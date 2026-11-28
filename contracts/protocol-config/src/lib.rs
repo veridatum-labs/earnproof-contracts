@@ -21,11 +21,16 @@ use earnproof_shared::{
     MAX_SCHEMA_ACTIVATION_NOTICE_SECONDS, MAX_SCHEMA_LINEAGE_DEPTH, MAX_SCHEMA_PROOF_TYPES,
     MAX_SCHEMA_VALIDITY_SECONDS, MIGRATION_STATUS_VERSION, PROTOCOL_CONFIG_INTERFACE_VERSION,
     SHA256_COMMITMENT_ALGORITHM_V1, TTL_EXTEND_TO_LEDGERS, TTL_THRESHOLD_LEDGERS,
+    MultiActionBatch, MultiActionProposal, MultiActionExecutionStatus, MultiActionExecutionRecord,
+    is_valid_multi_action_batch, multi_action_batch_commitment,
+    MULTI_ACTION_BATCH_ENCODING_VERSION, MAX_BATCH_ACTIONS,
+    INVARIANT_CHECKPOINT_RECEIPT_VERSION, INVARIANT_STATUS_PASSED, INVARIANT_STATUS_FAILED,
+    INVARIANT_STATUS_BLOCKED, INVARIANT_CHECKPOINT_BUFFER_SIZE,
+    compute_invariant_checkpoint_receipt_hash, InvariantCheckpointReceipt,
 };
 use earnproof_shared::{
     hash_algorithm_activate, hash_algorithm_approve, hash_algorithm_deprecate,
-    hash_algorithm_permits, HashAlgorithmRecord, HashAlgorithmUse,
-    ProtocolConfigError,
+    hash_algorithm_permits, HashAlgorithmRecord, HashAlgorithmUse, ProtocolConfigError,
 };
 use soroban_sdk::{
     contract, contractevent, contractimpl, contracttype, xdr::ToXdr, Address, BytesN, Env, Symbol,
@@ -107,9 +112,29 @@ enum DataKey {
     EmergencyActionNonce,
     /// Governed retention cap and prune watermark for one bounded history.
     HistoryRetention(HistoryKind),
+    // ── multi-action governance proposals (issue #348) ──────────────────
+    MultiActionProposal(BytesN<32>),
+    MultiActionSnapshot(BytesN<32>),
+    MultiActionApproverSnapshot(BytesN<32>),
+    MultiActionDomain(BytesN<32>),
+    MultiActionNonce,
+    /// Ring buffer slot (0 to INVARIANT_CHECKPOINT_BUFFER_SIZE - 1) holding
+    /// one InvariantCheckpointReceipt.
+    InvariantCheckpointRing(u32),
+    /// Monotonically-increasing total count of invariant checkpoint receipts
+    /// ever appended (for ring buffer wrapping).
+    InvariantCheckpointTotal,
+    /// Map from WASM hash to most recent InvariantCheckpointReceipt for that upgrade.
+    InvariantCheckpointByHash(BytesN<32>),
+    /// Retention policy for invariant checkpoint history.
+    InvariantCheckpointRetention,
+    /// Final invariant checkpoint recorded at migration completion.
+    MigrationFinalCheckpoint,
+    /// Governance-triggered invariant audit receipt.
+    GovernanceInvariantReceipt(BytesN<32>),
 }
 
-// ── admin transfer events ─────────────────────────────────────────────────────────
+// ?? admin transfer events ?????????????????????????????????????????????????????????
 
 #[contractevent]
 pub struct AdminTransferNominated {
@@ -129,6 +154,32 @@ pub struct GovernanceReceiptCommitted {
     pub resulting_config_version: u32,
 }
 
+/// Emitted when an invariant checkpoint receipt is successfully recorded
+/// during contract upgrade or migration.
+#[contractevent]
+pub struct InvariantCheckpointRecorded {
+    pub wasm_hash: BytesN<32>,
+    pub receipt_hash: BytesN<32>,
+    pub invariant_result_status: u32,
+    pub execution_ledger: u32,
+}
+
+/// Emitted when the final invariant checkpoint is recorded at migration completion.
+#[contractevent]
+pub struct MigrationFinalCheckpointRecorded {
+    pub receipt_hash: BytesN<32>,
+    pub target_layout_version: u32,
+    pub execution_ledger: u32,
+}
+
+/// Emitted when a governance-approved invariant audit is executed.
+#[contractevent]
+pub struct InvariantAuditExecuted {
+    pub proposal_id: BytesN<32>,
+    pub receipt_hash: BytesN<32>,
+    pub invariant_result_status: u32,
+}
+
 #[contractevent]
 pub struct AdminTransferCancelled {
     pub pending_admin: Address,
@@ -142,7 +193,7 @@ pub struct AdminTransferExpired {
     pub cleaned_at_ledger: u32,
 }
 
-// ── existing events ─────────────────────────────────────────────────────────
+// ?? existing events ?????????????????????????????????????????????????????????
 
 #[contractevent]
 pub struct Initialized {
@@ -383,7 +434,50 @@ pub struct EmergencyActionExecuted {
     pub reason_commitment: BytesN<32>,
 }
 
+// ── multi-action governance events (issue #348) ──────────────────────────────
+
+#[contractevent]
+pub struct MultiActionProposed {
+    pub proposal_id: BytesN<32>,
+    pub batch_commitment: BytesN<32>,
+    pub action_count: u32,
+    pub proposer: Address,
+}
+
+#[contractevent]
+pub struct MultiActionApproved {
+    pub proposal_id: BytesN<32>,
+    pub signer: Address,
+}
+
+#[contractevent]
+pub struct MultiActionExecutionStarted {
+    pub proposal_id: BytesN<32>,
+    pub action_count: u32,
+}
+
+#[contractevent]
+pub struct MultiActionExecuted {
+    pub proposal_id: BytesN<32>,
+    pub config_version: u32,
+    pub receipt_hash: BytesN<32>,
+}
+
+#[contractevent]
+pub struct MultiActionRolledBack {
+    pub proposal_id: BytesN<32>,
+    pub failed_action_index: u32,
+    pub error: ContractError,
+}
+
+#[contractevent]
+pub struct MultiActionCancelled {
+    pub proposal_id: BytesN<32>,
+    pub cancelled_by: Address,
+}
+
 // ── upgrade events ───────────────────────────────────────────────────────────
+// ?? upgrade events ???????????????????????????????????????????????????????????
 
 /// Emitted when the admin adds a WASM hash to the upgrade allowlist.
 #[contractevent]
@@ -824,9 +918,7 @@ impl ProtocolConfigContract {
             .instance()
             .get(&DataKey::PauseAcknowledgementCount)
             .unwrap_or(0);
-        if sequence == u32::MAX {
-            return Err(ContractError::InvalidState);
-        }
+        let next_sequence = sequence.checked_add(1).ok_or(ContractError::InvalidState)?;
         let record = PauseAcknowledgementRecord {
             record_version: 1,
             sequence,
@@ -841,7 +933,7 @@ impl ProtocolConfigContract {
         env.storage().persistent().set(&history_key, &record);
         env.storage()
             .instance()
-            .set(&DataKey::PauseAcknowledgementCount, &(sequence + 1));
+            .set(&DataKey::PauseAcknowledgementCount, &next_sequence);
         for key in [&hash_key, &history_key] {
             env.storage().persistent().extend_ttl(
                 key,
@@ -849,7 +941,7 @@ impl ProtocolConfigContract {
                 TTL_EXTEND_TO_LEDGERS,
             );
         }
-        Self::prune_configured_history(&env, HistoryKind::PauseAcknowledgement, sequence + 1);
+        Self::prune_configured_history(&env, HistoryKind::PauseAcknowledgement, next_sequence);
         Self::extend_instance_ttl(env.clone());
         PauseAcknowledged {
             record: record.clone(),
@@ -1060,7 +1152,7 @@ impl ProtocolConfigContract {
         Ok(())
     }
 
-    // ── capability bitmap, storage layout, deployment identity, grace ─────────
+    // ?? capability bitmap, storage layout, deployment identity, grace ?????????
 
     /// Versioned capability report. The bitmap is a constant of the deployed
     /// code; only `contract_version` is read from storage.
@@ -1080,6 +1172,11 @@ impl ProtocolConfigContract {
             PROTOCOL_CONFIG_CAPABILITIES,
             capability,
         )
+    }
+
+    /// This leaf contract has no governed contract dependencies.
+    pub fn get_dependencies(env: Env) -> Vec<Address> {
+        Vec::new(&env)
     }
 
     /// Active storage layout, code layout, pending migration target, and
@@ -1456,7 +1553,7 @@ impl ProtocolConfigContract {
             return Err(ContractError::InvalidInput);
         }
 
-        let existing = Self::stored_predecessor(env.clone(), version);
+        let existing = Self::peek_predecessor(&env, version);
         if existing.is_some_and(|stored| stored != predecessor)
             || (existing.is_none()
                 && predecessor != 0
@@ -1527,7 +1624,7 @@ impl ProtocolConfigContract {
         chain
     }
 
-    // ── commitment hash algorithm registry ────────────────────────────────────
+    // ?? commitment hash algorithm registry ????????????????????????????????????
 
     /// Admin-only: approves a new commitment hash algorithm identifier.
     /// Approval alone does not allow new commitments; see
@@ -2135,10 +2232,10 @@ impl ProtocolConfigContract {
         supported
     }
 
-    // ── schema payload size limits ───────────────────────────────────────────
+    // ?? schema payload size limits ???????????????????????????????????????????
 
     /// Admin-only: set the maximum auxiliary payload size (in bytes) a proof
-    /// registered under `version` may carry. Applies going forward only —
+    /// registered under `version` may carry. Applies going forward only ?
     /// proofs already registered are never re-validated against a changed
     /// limit.
     pub fn set_schema_payload_limit(
@@ -2857,14 +2954,14 @@ impl ProtocolConfigContract {
         limit
     }
 
-    // ── bounded configuration change history ─────────────────────────────────
+    // ?? bounded configuration change history ?????????????????????????????????
 
     /// Returns up to `limit` change-history entries starting at `cursor`
     /// (an absolute, monotonically increasing sequence number; `0` is the
     /// very first change ever recorded).
     ///
     /// If `cursor` refers to an entry the ring has already evicted, the read
-    /// starts at the oldest entry still available rather than erroring — a
+    /// starts at the oldest entry still available rather than erroring ? a
     /// stale cursor is clamped forward, deterministically, instead of
     /// panicking. `limit` is capped at `MAX_CONFIG_HISTORY_PAGE` regardless of
     /// the requested value.
@@ -3128,7 +3225,7 @@ impl ProtocolConfigContract {
             .unwrap_or(0)
     }
 
-    // ── upgrade governance ───────────────────────────────────────────────────
+    // ?? upgrade governance ???????????????????????????????????????????????????
 
     /// Returns the stored monotonic contract version (separate from the
     /// config-mutation counter).  Starts at 1 after `initialize`.
@@ -3299,7 +3396,7 @@ impl ProtocolConfigContract {
         .publish(&env);
     }
 
-    // ── private helpers ──────────────────────────────────────────────────────
+    // ?? private helpers ??????????????????????????????????????????????????????
 
     fn ensure_nonzero_version(version: u32) -> Result<(), ContractError> {
         if version == 0 {
@@ -3755,6 +3852,14 @@ impl ProtocolConfigContract {
         predecessor
     }
 
+    /// Validation-only read. Unlike public observation queries, this never
+    /// changes TTL and therefore keeps rejected mutations fully atomic.
+    fn peek_predecessor(env: &Env, version: u32) -> Option<u32> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SchemaPredecessor(version))
+    }
+
     fn stored_schema_replacement(env: Env, version: u32) -> Option<SchemaReplacementPointer> {
         let key = DataKey::SchemaReplacement(version);
         let pointer = env.storage().persistent().get(&key);
@@ -3768,6 +3873,12 @@ impl ProtocolConfigContract {
         pointer
     }
 
+    fn peek_schema_replacement(env: &Env, version: u32) -> Option<SchemaReplacementPointer> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SchemaReplacement(version))
+    }
+
     fn replacement_reaches(env: Env, start: u32, target: u32) -> Result<bool, ContractError> {
         let mut current = start;
         let mut visited = Vec::new(&env);
@@ -3779,7 +3890,7 @@ impl ProtocolConfigContract {
                 return Err(ContractError::InvalidState);
             }
             visited.push_back(current);
-            match Self::stored_schema_replacement(env.clone(), current) {
+            match Self::peek_schema_replacement(&env, current) {
                 Some(pointer) => current = pointer.replacement_version,
                 None => return Ok(false),
             }
@@ -3863,7 +3974,7 @@ impl ProtocolConfigContract {
             if current == target {
                 return true;
             }
-            match Self::stored_predecessor(env.clone(), current) {
+            match Self::peek_predecessor(&env, current) {
                 Some(predecessor) => current = predecessor,
                 None => return false,
             }
@@ -4346,13 +4457,13 @@ mod test {
     use earnproof_shared::{
         AdminTransferState, ConfigChangeCategory, ContractError, CriticalAction,
         CriticalActionPolicy, DisputeFilingAnchor, DisputeFilingPolicy, EmergencyAction,
-        EmergencyFastTrackPolicy, GovernanceApprovalEligibility, PauseScope, SchemaRateLimit,
-        ADMIN_TRANSFER_EXPIRY_LEDGERS, CRITICAL_ACTION_APPROVAL_EXPIRY_LEDGERS,
-        DISPUTE_FILING_POLICY_VERSION, GOVERNANCE_ACTION_HASH_VERSION,
-        SCHEMA_POLICY_DIGEST_VERSION, TTL_THRESHOLD_LEDGERS,
+        EmergencyFastTrackPolicy, GovernanceApprovalEligibility, PauseScope, SchemaCompatibility,
+        SchemaRateLimit, SchemaReplacementPointer, ADMIN_TRANSFER_EXPIRY_LEDGERS,
+        CRITICAL_ACTION_APPROVAL_EXPIRY_LEDGERS, DISPUTE_FILING_POLICY_VERSION,
+        GOVERNANCE_ACTION_HASH_VERSION, SCHEMA_POLICY_DIGEST_VERSION, TTL_THRESHOLD_LEDGERS,
     };
     use soroban_sdk::{
-        testutils::{storage::Persistent as _, Address as _, Ledger as _},
+        testutils::{storage::Persistent as _, Address as _, Events as _, Ledger as _},
         Address, BytesN, Env, Vec,
     };
 
@@ -4373,7 +4484,7 @@ mod test {
         (env, client, admin)
     }
 
-    // ── existing tests ────────────────────────────────────────────────────────
+    // ?? existing tests ????????????????????????????????????????????????????????
 
     #[test]
     fn exposes_a_stable_interface_version() {
@@ -4667,7 +4778,7 @@ mod test {
         });
     }
 
-    // ── upgrade governance tests ──────────────────────────────────────────────
+    // ?? upgrade governance tests ??????????????????????????????????????????????
 
     #[test]
     fn approve_and_check_allowlist() {
@@ -4731,7 +4842,7 @@ mod test {
         client.approve_upgrade(&hash, &2);
         env.set_auths(&[]);
 
-        // Attempt upgrade without auth — must panic.
+        // Attempt upgrade without auth ? must panic.
         client.upgrade_contract(&hash);
     }
 
@@ -4740,7 +4851,7 @@ mod test {
     ///
     /// Note: in the test environment `update_current_contract_wasm` is a no-op
     /// (the WASM is not actually swapped) but all surrounding state transitions
-    /// — version bump, allowlist removal, event emission — are fully exercised.
+    /// ? version bump, allowlist removal, event emission ? are fully exercised.
     #[test]
     fn upgrade_contract_advances_version_and_consumes_allowlist() {
         let (env, client, _admin) = setup();
@@ -4769,7 +4880,7 @@ mod test {
 
         client.approve_upgrade(&hash, &2);
         client.upgrade_contract(&hash);
-        // Second application must fail — entry was consumed.
+        // Second application must fail ? entry was consumed.
         client.upgrade_contract(&hash);
     }
 
@@ -4809,7 +4920,7 @@ mod test {
         client.upgrade_contract(&hash_v2);
         assert_eq!(client.get_contract_version(), 2);
 
-        // Attempt to allowlist a hash that would install version 1 — rejected.
+        // Attempt to allowlist a hash that would install version 1 ? rejected.
         client.approve_upgrade(&old_hash, &1);
     }
 
@@ -4826,7 +4937,7 @@ mod test {
         env.mock_all_auths();
         client.initialize(&admin);
 
-        // Only authorize `other`, not `admin` — should panic.
+        // Only authorize `other`, not `admin` ? should panic.
         env.mock_auths(&[soroban_sdk::testutils::MockAuth {
             address: &other,
             invoke: &soroban_sdk::testutils::MockAuthInvoke {
@@ -4843,7 +4954,7 @@ mod test {
         client.approve_upgrade(&BytesN::from_array(&env, &[0xaa; 32]), &2);
     }
 
-    // ── numeric boundary tests ────────────────────────────────────────────────
+    // ?? numeric boundary tests ????????????????????????????????????????????????
 
     /// Table-driven tests for schema version boundaries.
     /// Schema versions must be >= MIN_SCHEMA_VERSION (1).
@@ -4991,7 +5102,7 @@ mod test {
         let config_before = client.get_config_version();
         let approved_before = client.is_schema_version_approved(&999);
 
-        // Attempt to approve version 0 — should panic
+        // Attempt to approve version 0 ? should panic
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             client.approve_schema_version(&0);
         }));
@@ -5045,7 +5156,7 @@ mod test {
         );
     }
 
-    // ── adversarial initialization tests ───────────────────────────────────────
+    // ?? adversarial initialization tests ???????????????????????????????????????
 
     /// Verify that first initialization writes exactly the documented state
     /// with no partial writes or missing fields.
@@ -5167,7 +5278,7 @@ mod test {
     /// without state or event changes.
     ///
     /// This tests that the re-initialization guard does not discriminate
-    /// based on caller identity — it prevents any re-initialization attempt.
+    /// based on caller identity ? it prevents any re-initialization attempt.
     #[test]
     fn reinitialization_by_different_admin_fails_atomically() {
         let env = Env::default();
@@ -5245,7 +5356,7 @@ mod test {
         );
     }
 
-    /// Verify that the re-initialization guard is truly the only barrier —
+    /// Verify that the re-initialization guard is truly the only barrier ?
     /// the panic message must indicate "already initialized", not a different
     /// validation error.
     #[test]
@@ -5269,7 +5380,7 @@ mod test {
     }
 
     /// Verify that the re-initialization guard takes effect immediately after
-    /// the first initialize() call completes — no transient window during which
+    /// the first initialize() call completes ? no transient window during which
     /// a second initialize could partially succeed.
     #[test]
     fn reinitialization_guard_active_immediately() {
@@ -5389,7 +5500,7 @@ mod test {
         .is_err());
     }
 
-    // ── genesis identity (issue #192) ────────────────────────────────────────
+    // ?? genesis identity (issue #192) ????????????????????????????????????????
 
     #[test]
     fn genesis_is_recorded_at_initialization() {
@@ -5459,7 +5570,7 @@ mod test {
         assert_eq!(result, Err(Ok(ContractError::NotInitialized)));
     }
 
-    // ── schema payload size limits (issue #190) ──────────────────────────────
+    // ?? schema payload size limits (issue #190) ??????????????????????????????
 
     #[test]
     fn unset_schema_gets_the_default_payload_limit() {
@@ -6164,7 +6275,7 @@ mod test {
         );
     }
 
-    // ── bounded configuration change history (issue #193) ────────────────────
+    // ?? bounded configuration change history (issue #193) ????????????????????
 
     #[test]
     fn change_history_starts_empty() {
@@ -6265,6 +6376,53 @@ mod test {
 
         assert_eq!(client.get_config_history_cursor(), cursor_before);
         assert_eq!(client.get_config_history(&0, &10).len(), cursor_before);
+    }
+
+    #[test]
+    fn rejected_replacement_cycle_preserves_state_events_and_traversed_ttl() {
+        let (env, client, _admin) = setup();
+        client.approve_schema_version(&1);
+        client.approve_schema_version(&2);
+        client.approve_schema_version(&3);
+
+        env.as_contract(&client.address, || {
+            for (from, to) in [(2u32, 3u32), (3u32, 1u32)] {
+                let key = DataKey::SchemaReplacement(from);
+                env.storage().persistent().set(
+                    &key,
+                    &SchemaReplacementPointer {
+                        pointer_version: 1,
+                        deprecated_version: from,
+                        replacement_version: to,
+                        compatibility: SchemaCompatibility::MigrationRequired,
+                        effective_ledger: env.ledger().sequence(),
+                    },
+                );
+                env.storage().persistent().extend_ttl(&key, 100, 500);
+            }
+        });
+
+        let version_before = client.get_config_version();
+        let events_before = env.events().all().len();
+        let ttl_before = env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::SchemaReplacement(2))
+        });
+
+        assert_eq!(
+            client.try_deprecate_schema_to(&1, &2, &SchemaCompatibility::MigrationRequired,),
+            Err(Ok(ContractError::InvalidState))
+        );
+        assert_eq!(client.get_config_version(), version_before);
+        assert_eq!(env.events().all().len(), events_before);
+        assert_eq!(client.get_schema_replacement(&1), None);
+        let ttl_after = env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::SchemaReplacement(2))
+        });
+        assert_eq!(ttl_after, ttl_before);
     }
 
     /// Test-only helper mirroring the contract's private `commit` so the
@@ -6808,5 +6966,536 @@ mod test {
             result.is_err(),
             "queries on decommissioned contract must fail"
         );
+    // ── multi-action governance proposals (issue #348) ──────────────────────
+
+    pub fn propose_multi_action(
+        env: Env,
+        batch: MultiActionBatch,
+    ) -> Result<BytesN<32>, ContractError> {
+        Self::ensure_not_decommissioned(&env)?;
+        let admin = Self::get_admin(env.clone())?;
+        Self::require_auth(&admin);
+        
+        if !is_valid_multi_action_batch(&batch) {
+            return Err(ContractError::InvalidMultiActionBatch);
+        }
+        
+        let policy = Self::critical_action_policy(&env);
+        if !policy.enabled {
+            return Err(ContractError::InvalidState);
+        }
+
+        let nonce = env
+            .storage()
+            .instance()
+            .get::<_, u32>(&DataKey::MultiActionNonce)
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(ContractError::InvalidState)?;
+        
+        let proposal_id = multi_action_batch_commitment(
+            &env,
+            &env.current_contract_address(),
+            &batch,
+            nonce,
+        );
+        
+        let created_at = env.ledger().sequence();
+        let expires_at = created_at
+            .checked_add(CRITICAL_ACTION_APPROVAL_EXPIRY_LEDGERS)
+            .ok_or(ContractError::InvalidInput)?;
+
+        env.storage()
+            .instance()
+            .set(&DataKey::MultiActionNonce, &nonce);
+
+        let batch_commitment = multi_action_batch_commitment(
+            &env,
+            &env.current_contract_address(),
+            &batch,
+            nonce,
+        );
+
+        let proposal = MultiActionProposal {
+            batch: batch.clone(),
+            policy: policy.clone(),
+            proposer: admin.clone(),
+            approvals: Vec::new(&env),
+            created_at,
+            expires_at,
+        };
+
+        let key = DataKey::MultiActionProposal(proposal_id.clone());
+        env.storage().persistent().set(&key, &proposal);
+
+        let approval_snapshot_key = DataKey::MultiActionSnapshot(proposal_id.clone());
+        let approval_snapshot = GovernanceApprovalSnapshot {
+            snapshot_version: GOVERNANCE_APPROVAL_SNAPSHOT_VERSION,
+            policy_version: Self::get_critical_policy_version(env.clone()),
+            threshold: policy.threshold,
+            signer_set_digest: earnproof_shared::governance_signer_set_digest(
+                &env,
+                &policy.signers,
+            ),
+        };
+        env.storage()
+            .persistent()
+            .set(&approval_snapshot_key, &approval_snapshot);
+
+        let approver_snapshot_key = DataKey::MultiActionApproverSnapshot(proposal_id.clone());
+        let approver_snapshot = Self::approver_snapshot(&env, &policy);
+        env.storage()
+            .persistent()
+            .set(&approver_snapshot_key, &approver_snapshot);
+
+        env.storage().persistent().extend_ttl(
+            &key,
+            TTL_THRESHOLD_LEDGERS,
+            CRITICAL_ACTION_APPROVAL_EXPIRY_LEDGERS + TTL_THRESHOLD_LEDGERS,
+        );
+        env.storage().persistent().extend_ttl(
+            &approval_snapshot_key,
+            TTL_THRESHOLD_LEDGERS,
+            CRITICAL_ACTION_APPROVAL_EXPIRY_LEDGERS + TTL_THRESHOLD_LEDGERS,
+        );
+        env.storage().persistent().extend_ttl(
+            &approver_snapshot_key,
+            TTL_THRESHOLD_LEDGERS,
+            CRITICAL_ACTION_APPROVAL_EXPIRY_LEDGERS + TTL_THRESHOLD_LEDGERS,
+        );
+
+        Self::extend_instance_ttl(env.clone());
+
+        MultiActionProposed {
+            proposal_id: proposal_id.clone(),
+            batch_commitment,
+            action_count: batch.actions.len() as u32,
+            proposer: admin,
+        }
+        .publish(&env);
+
+        Ok(proposal_id)
+    }
+
+    pub fn get_multi_action_proposal(
+        env: Env,
+        proposal_id: BytesN<32>,
+    ) -> Option<MultiActionProposal> {
+        let key = DataKey::MultiActionProposal(proposal_id);
+        let proposal = env.storage().persistent().get(&key);
+        if proposal.is_some() {
+            env.storage().persistent().extend_ttl(
+                &key,
+                TTL_THRESHOLD_LEDGERS,
+                CRITICAL_ACTION_APPROVAL_EXPIRY_LEDGERS + TTL_THRESHOLD_LEDGERS,
+            );
+        }
+        proposal
+    }
+
+    pub fn approve_multi_action(
+        env: Env,
+        proposal_id: BytesN<32>,
+        signer: Address,
+    ) -> Result<(), ContractError> {
+        Self::ensure_not_decommissioned(&env)?;
+        Self::require_auth(&signer);
+
+        let proposal = Self::get_multi_action_proposal(env.clone(), proposal_id.clone())
+            .ok_or(ContractError::MultiActionProposalNotFound)?;
+
+        if env.ledger().sequence() >= proposal.expires_at {
+            return Err(ContractError::MultiActionProposalExpired);
+        }
+
+        if proposal.approvals.contains(&signer) {
+            return Err(ContractError::AlreadyExists);
+        }
+
+        let approver_snapshot_key = DataKey::MultiActionApproverSnapshot(proposal_id.clone());
+        let snapshot: GovernanceApproverSnapshot = env
+            .storage()
+            .persistent()
+            .get(&approver_snapshot_key)
+            .ok_or(ContractError::NotFound)?;
+
+        let is_signer = snapshot
+            .approvers
+            .iter()
+            .any(|approver| approver.address == signer);
+
+        if !is_signer {
+            return Err(ContractError::Unauthorized);
+        }
+
+        let mut updated_approvals = proposal.approvals.clone();
+        updated_approvals.push_back(signer.clone());
+
+        let updated_proposal = MultiActionProposal {
+            approvals: updated_approvals,
+            ..proposal
+        };
+
+        let key = DataKey::MultiActionProposal(proposal_id.clone());
+        env.storage().persistent().set(&key, &updated_proposal);
+        env.storage().persistent().extend_ttl(
+            &key,
+            TTL_THRESHOLD_LEDGERS,
+            CRITICAL_ACTION_APPROVAL_EXPIRY_LEDGERS + TTL_THRESHOLD_LEDGERS,
+        );
+
+        Self::extend_instance_ttl(env.clone());
+
+        MultiActionApproved {
+            proposal_id,
+            signer,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    pub fn execute_multi_action(
+        env: Env,
+        proposal_id: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        Self::ensure_not_decommissioned(&env)?;
+        
+        let proposal = Self::get_multi_action_proposal(env.clone(), proposal_id.clone())
+            .ok_or(ContractError::MultiActionProposalNotFound)?;
+
+        if env.ledger().sequence() >= proposal.expires_at {
+            return Err(ContractError::MultiActionProposalExpired);
+        }
+
+        let approval_snapshot_key = DataKey::MultiActionSnapshot(proposal_id.clone());
+        let approval_snapshot: GovernanceApprovalSnapshot = env
+            .storage()
+            .persistent()
+            .get(&approval_snapshot_key)
+            .ok_or(ContractError::NotFound)?;
+
+        if proposal.approvals.len() as u32 < approval_snapshot.threshold {
+            return Err(ContractError::MultiActionInsufficientApprovals);
+        }
+
+        MultiActionExecutionStarted {
+            proposal_id: proposal_id.clone(),
+            action_count: proposal.batch.actions.len() as u32,
+        }
+        .publish(&env);
+
+        for (index, action) in proposal.batch.actions.iter().enumerate() {
+            Self::execute_single_action(env.clone(), action.clone())
+                .map_err(|err| {
+                    MultiActionRolledBack {
+                        proposal_id: proposal_id.clone(),
+                        failed_action_index: index as u32,
+                        error: err,
+                    }
+                    .publish(&env);
+                    err
+                })?;
+        }
+
+        Self::bump_config_version(env.clone());
+        let config_version = Self::get_config_version(env.clone());
+        let batch_commitment = multi_action_batch_commitment(
+            &env,
+            &env.current_contract_address(),
+            &proposal.batch,
+            env.storage()
+                .instance()
+                .get::<_, u32>(&DataKey::MultiActionNonce)
+                .unwrap_or(0),
+        );
+
+        let receipt_hash = env.crypto().sha256(&(
+            Symbol::new(&env, "multi_action_receipt"),
+            proposal_id.clone(),
+            config_version,
+            env.ledger().sequence(),
+        )
+        .to_xdr(&env))
+        .to_bytes();
+
+        Self::append_config_history(
+            env.clone(),
+            ConfigChangeCategory::CriticalApproval,
+            batch_commitment,
+        );
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::MultiActionProposal(proposal_id.clone()));
+        env.storage()
+            .persistent()
+            .remove(&approval_snapshot_key);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::MultiActionApproverSnapshot(proposal_id.clone()));
+
+        Self::extend_instance_ttl(env.clone());
+
+        MultiActionExecuted {
+            proposal_id,
+            config_version,
+            receipt_hash,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    fn execute_single_action(
+        env: Env,
+        action: CriticalAction,
+    ) -> Result<(), ContractError> {
+        match action {
+            CriticalAction::SchemaApproval(version) => {
+                Self::execute_schema_approval(env, version)
+            }
+            CriticalAction::SchemaActivation(version, activates_at) => {
+                Self::execute_schema_activation(env, version, activates_at)
+            }
+            CriticalAction::SchemaDeprecation(version) => {
+                Self::execute_schema_deprecation(env, version)
+            }
+            CriticalAction::SchemaReplacement(deprecated, replacement, compatibility) => {
+                Self::execute_schema_replacement(env, deprecated, replacement, compatibility)
+            }
+            CriticalAction::SchemaPayloadLimit(version, limit) => {
+                Self::execute_schema_payload_limit(env, version, limit)
+            }
+            CriticalAction::ApprovalPolicyUpdate(new_policy) => {
+                Self::execute_approval_policy_update(env, new_policy)
+            }
+            CriticalAction::EmergencyPolicyUpdate(new_policy) => {
+                Self::execute_emergency_policy_update(env, new_policy)
+            }
+            CriticalAction::IssuerRegistryReplacement(_) 
+            | CriticalAction::ProtocolConfigReplacement(_) => {
+                Err(ContractError::InvalidInput)
+            }
+        }
+    }
+
+    fn execute_schema_approval(env: Env, version: u32) -> Result<(), ContractError> {
+        if Self::is_scope_paused(env.clone(), PauseScope::Updates) {
+            return Err(ContractError::ProtocolPaused);
+        }
+        
+        let schema_version = Self::get_schema_version(env.clone(), version);
+        if schema_version.is_some() {
+            return Err(ContractError::AlreadyExists);
+        }
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::SchemaVersion(version), &true);
+
+        SchemaApproved { version }.publish(&env);
+        Ok(())
+    }
+
+    fn execute_schema_activation(env: Env, version: u32, activates_at: u64) -> Result<(), ContractError> {
+        if Self::is_scope_paused(env.clone(), PauseScope::Updates) {
+            return Err(ContractError::ProtocolPaused);
+        }
+
+        if !Self::get_schema_version(env.clone(), version).unwrap_or(false) {
+            return Err(ContractError::InvalidInput);
+        }
+
+        let min_notice = Self::get_min_schema_activation_notice(env.clone());
+        let proposed_at = env.ledger().sequence() as u64;
+        if activates_at < proposed_at + min_notice {
+            return Err(ContractError::InvalidTimingConfig);
+        }
+
+        let notice = SchemaActivationNotice {
+            notice_version: 1,
+            schema_version: version,
+            proposed_at,
+            activates_at,
+            evidence_bundle: None,
+            minimum_notice_seconds: min_notice,
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::SchemaActivation(version), &notice);
+
+        SchemaActivationScheduled {
+            version,
+            proposed_at,
+            activates_at,
+            minimum_notice_seconds: min_notice,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    fn execute_schema_deprecation(env: Env, version: u32) -> Result<(), ContractError> {
+        if Self::is_scope_paused(env.clone(), PauseScope::Updates) {
+            return Err(ContractError::ProtocolPaused);
+        }
+
+        if !Self::get_schema_version(env.clone(), version).unwrap_or(false) {
+            return Err(ContractError::InvalidInput);
+        }
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::SchemaVersion(version));
+
+        SchemaDeprecated { version }.publish(&env);
+        Ok(())
+    }
+
+    fn execute_schema_replacement(
+        env: Env,
+        deprecated: u32,
+        replacement: u32,
+        compatibility: SchemaCompatibility,
+    ) -> Result<(), ContractError> {
+        if Self::is_scope_paused(env.clone(), PauseScope::Updates) {
+            return Err(ContractError::ProtocolPaused);
+        }
+
+        if !Self::get_schema_version(env.clone(), deprecated).unwrap_or(false) {
+            return Err(ContractError::InvalidInput);
+        }
+
+        if !Self::get_schema_version(env.clone(), replacement).unwrap_or(false) {
+            return Err(ContractError::InvalidInput);
+        }
+
+        let pointer = SchemaReplacementPointer {
+            pointer_version: 1,
+            deprecated_version: deprecated,
+            replacement_version: replacement,
+            compatibility,
+            effective_ledger: env.ledger().sequence(),
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::SchemaReplacement(deprecated), &pointer);
+
+        SchemaReplacementSet {
+            deprecated_version: deprecated,
+            replacement_version: replacement,
+            compatibility,
+            effective_ledger: env.ledger().sequence(),
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    fn execute_schema_payload_limit(env: Env, version: u32, limit: u32) -> Result<(), ContractError> {
+        if Self::is_scope_paused(env.clone(), PauseScope::Updates) {
+            return Err(ContractError::ProtocolPaused);
+        }
+
+        if !Self::get_schema_version(env.clone(), version).unwrap_or(false) {
+            return Err(ContractError::InvalidInput);
+        }
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::SchemaPayloadLimit(version), &limit);
+
+        SchemaPayloadLimitSet {
+            version,
+            max_size: limit,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    fn execute_approval_policy_update(
+        env: Env,
+        new_policy: CriticalActionPolicy,
+    ) -> Result<(), ContractError> {
+        env.storage()
+            .instance()
+            .set(&DataKey::CriticalActionPolicy, &new_policy);
+        
+        let version = env
+            .storage()
+            .instance()
+            .get::<_, u32>(&DataKey::CriticalActionPolicyVersion)
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(ContractError::InvalidState)?;
+        
+        env.storage()
+            .instance()
+            .set(&DataKey::CriticalActionPolicyVersion, &version);
+
+        CriticalActionPolicySet {
+            enabled: new_policy.enabled,
+            threshold: new_policy.threshold,
+            signer_count: new_policy.signers.len() as u32,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    fn execute_emergency_policy_update(
+        env: Env,
+        new_policy: EmergencyFastTrackPolicy,
+    ) -> Result<(), ContractError> {
+        env.storage()
+            .instance()
+            .set(&DataKey::EmergencyFastTrackPolicy, &new_policy);
+
+        EmergencyFastTrackPolicySet {
+            enabled: new_policy.enabled,
+            threshold: new_policy.threshold,
+            guardian_count: new_policy.guardians.len() as u32,
+            max_lifetime_ledgers: new_policy.max_lifetime_ledgers,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    pub fn cancel_multi_action(
+        env: Env,
+        proposal_id: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        Self::ensure_not_decommissioned(&env)?;
+        
+        let _proposal = Self::get_multi_action_proposal(env.clone(), proposal_id.clone())
+            .ok_or(ContractError::MultiActionProposalNotFound)?;
+
+        let admin = Self::get_admin(env.clone())?;
+        Self::require_auth(&admin);
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::MultiActionProposal(proposal_id.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::MultiActionSnapshot(proposal_id.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::MultiActionApproverSnapshot(proposal_id.clone()));
+
+        Self::extend_instance_ttl(env.clone());
+
+        MultiActionCancelled {
+            proposal_id,
+            cancelled_by: admin,
+        }
+        .publish(&env);
+
+        Ok(())
     }
 }

@@ -33,12 +33,32 @@ use earnproof_shared::{
     hash_algorithm_permits, HashAlgorithmRecord, HashAlgorithmUse, ProtocolConfigError,
 };
 use soroban_sdk::{
-    contract, contractevent, contractimpl, contracttype, xdr::ToXdr, Address, BytesN, Env, Symbol,
+    contract, contractevent, contractimpl, contracttype, xdr::ToXdr, Address, Bytes, BytesN, Env, Symbol,
     Vec,
 };
 
 #[contract]
 pub struct ProtocolConfigContract;
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignatureSchemeRegistryVersion {
+    pub scheme_id: u32,
+    pub name: Symbol,
+    pub encoding_version: u32,
+    pub active: bool,
+    pub retired: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CanonicalSignatureConfig {
+    pub encoding_version: u32,
+    pub min_length: u32,
+    pub max_length: u32,
+    pub low_s_required: bool,
+    pub strict_ordering: bool,
+}
 
 #[contracttype]
 enum DataKey {
@@ -2260,6 +2280,52 @@ impl ProtocolConfigContract {
         );
         SchemaPayloadLimitSet { version, max_size }.publish(&env);
         Ok(())
+    }
+
+    /// Returns the active signature schemes and their canonical encoding policy.
+    pub fn get_signature_scheme_registry(
+        env: Env,
+    ) -> (Vec<SignatureSchemeRegistryVersion>, CanonicalSignatureConfig) {
+        let mut schemes = Vec::new(&env);
+        schemes.push_back(SignatureSchemeRegistryVersion {
+            scheme_id: 1,
+            name: Symbol::new(&env, "ed25519"),
+            encoding_version: 1,
+            active: true,
+            retired: false,
+        });
+        (
+            schemes,
+            CanonicalSignatureConfig {
+                encoding_version: 1,
+                min_length: 64,
+                max_length: 64,
+                low_s_required: false,
+                strict_ordering: true,
+            },
+        )
+    }
+
+    pub fn is_canonical_signature(env: Env, signature: Bytes) -> bool {
+        let policy = earnproof_shared::CanonicalSignaturePolicy {
+            scheme_id: 1,
+            encoding_version: 1,
+            min_length: 64,
+            max_length: 64,
+            low_s_required: false,
+            strict_ordering: true,
+        };
+        earnproof_shared::is_canonical_signature(&policy, &signature)
+    }
+
+    /// Returns only approvals that still match the proposal's immutable
+    /// signer snapshot. Duplicate addresses therefore never increase quorum.
+    pub fn get_distinct_approval_count(env: Env, proposal_id: BytesN<32>) -> u32 {
+        let Some(proposal) = Self::get_critical_action_proposal(env.clone(), proposal_id.clone())
+        else {
+            return 0;
+        };
+        Self::eligible_approval_count(&env, &proposal_id, &proposal)
     }
 
     pub fn get_critical_action_policy(env: Env) -> CriticalActionPolicy {

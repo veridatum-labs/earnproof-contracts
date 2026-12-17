@@ -25,6 +25,27 @@ pub const INITIAL_AUTHORITY_POLICY_VERSION: u32 = 1;
 const REVOCATION_DOMAIN: &[u8] = b"earnproof.proof-registry.revocation.v1";
 const PARTICIPANT_DOMAIN: &[u8] = b"earnproof.proof-registry.participant.v1";
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CanonicalSignaturePolicy {
+    pub scheme_id: u32,
+    pub encoding_version: u32,
+    pub min_length: u32,
+    pub max_length: u32,
+    pub low_s_required: bool,
+    pub strict_ordering: bool,
+}
+
+pub const CANONICAL_SIGNATURE_ENCODING_VERSION: u32 = 1;
+pub const CANONICAL_SIGNATURE_SCHEME_ED25519: u32 = 1;
+
+pub fn is_canonical_signature(policy: &CanonicalSignaturePolicy, signature: &Bytes) -> bool {
+    let length = signature.len();
+    length >= policy.min_length
+        && length <= policy.max_length
+        && (policy.scheme_id != CANONICAL_SIGNATURE_SCHEME_ED25519 || length == 64)
+}
+
 /// Role under which a revocation was authorized.
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

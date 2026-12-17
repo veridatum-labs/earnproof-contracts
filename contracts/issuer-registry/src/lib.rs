@@ -101,6 +101,7 @@ enum DataKey {
     GovernanceAssignment(GovernanceRole, Address),
     GovernanceRoleDelay(GovernanceRole),
     RevocationTombstone(BytesN<32>),
+    SuspensionAuthority(BytesN<32>),
     /// Ring buffer slot for invariant checkpoint receipts.
     InvariantCheckpointRing(u32),
     /// Monotonically-increasing total count of invariant checkpoint receipts.
@@ -251,6 +252,19 @@ pub struct IssuerSuspended {
     pub reason_commitment: BytesN<32>,
     pub updated_at: u64,
     pub epoch: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SuspensionAuthority {
+    pub issuer_id_hash: BytesN<32>,
+    pub authority: Address,
+    pub authority_role: GovernanceRole,
+    pub policy_version: u32,
+    pub delegation_version: u32,
+    pub reason_commitment: BytesN<32>,
+    pub effective_ledger: u32,
+    pub effective_timestamp: u64,
 }
 
 /// Emitted when a suspended issuer is reactivated.
@@ -2296,6 +2310,15 @@ impl IssuerRegistryContract {
         )
     }
 
+    pub fn get_suspension_authority(
+        env: Env,
+        issuer_id_hash: BytesN<32>,
+    ) -> Option<SuspensionAuthority> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SuspensionAuthority(issuer_id_hash))
+    }
+
     pub fn suspend_issuers(
         env: Env,
         issuer_id_hashes: Vec<BytesN<32>>,
@@ -3574,11 +3597,14 @@ impl IssuerRegistryContract {
             return Err(IssuerError::InvalidAddress);
         }
         let admin = Self::get_admin(env.clone()).map_err(|_| IssuerError::IssuerNotFound)?;
-        if let Some(actor) = actor {
-            Self::require_active_role(&env, GovernanceRole::IssuerManagement, &actor)?;
+        let authority = actor.clone().unwrap_or_else(|| admin.clone());
+        let authority_role = if actor.is_some() {
+            Self::require_active_role(&env, GovernanceRole::IssuerManagement, &authority)?;
+            GovernanceRole::IssuerManagement
         } else {
             Self::require_auth(&admin);
-        }
+            GovernanceRole::Admin
+        };
         Self::consume_proposal(&env, &proposal_id).map_err(|_| IssuerError::InvalidTransition)?;
 
         let key = DataKey::Issuer(issuer_id_hash.clone());
@@ -3603,6 +3629,21 @@ impl IssuerRegistryContract {
         // timestamp. Timing is sourced only from the host ledger environment.
         let now = env.ledger().timestamp();
         let effective_ledger = env.ledger().sequence();
+        if status == IssuerStatus::Suspended {
+            let snapshot = SuspensionAuthority {
+                issuer_id_hash: issuer_id_hash.clone(),
+                authority,
+                authority_role,
+                policy_version: 1,
+                delegation_version: 1,
+                reason_commitment: reason_commitment.clone(),
+                effective_ledger,
+                effective_timestamp: now,
+            };
+            let snapshot_key = DataKey::SuspensionAuthority(issuer_id_hash.clone());
+            env.storage().persistent().set(&snapshot_key, &snapshot);
+            Self::extend_issuer_key_ttl(env.clone(), &snapshot_key);
+        }
         // Enforce cooldown and capacity, and adjust the active-issuer count, per
         // transition. All checks that can reject the call run before any state
         // is written, so a rejected transition mutates nothing.

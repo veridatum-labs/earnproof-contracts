@@ -41,6 +41,26 @@ use soroban_sdk::{
 pub struct ProtocolConfigContract;
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignatureSchemeRegistryVersion {
+    pub scheme_id: u32,
+    pub name: Symbol,
+    pub encoding_version: u32,
+    pub active: bool,
+    pub retired: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CanonicalSignatureConfig {
+    pub encoding_version: u32,
+    pub min_length: u32,
+    pub max_length: u32,
+    pub low_s_required: bool,
+    pub strict_ordering: bool,
+}
+
+#[contracttype]
 enum DataKey {
     MigrationStatus,
     Admin,
@@ -2260,6 +2280,62 @@ impl ProtocolConfigContract {
         );
         SchemaPayloadLimitSet { version, max_size }.publish(&env);
         Ok(())
+    }
+
+    pub fn get_signature_scheme_registry(
+        env: Env,
+    ) -> (Vec<SignatureSchemeRegistryVersion>, CanonicalSignatureConfig) {
+        let mut schemes = Vec::new(&env);
+        schemes.push_back(SignatureSchemeRegistryVersion {
+            scheme_id: 1,
+            name: Symbol::new(&env, "ed25519"),
+            encoding_version: 1,
+            active: true,
+            retired: false,
+        });
+        (
+            schemes,
+            CanonicalSignatureConfig {
+                encoding_version: 1,
+                min_length: 64,
+                max_length: 64,
+                low_s_required: false,
+                strict_ordering: true,
+            },
+        )
+    }
+
+    pub fn derive_contract_call_receipt_digest(
+        env: Env,
+        caller: Address,
+        operation: Symbol,
+        arguments_commitment: BytesN<32>,
+        result_code: u32,
+        events_root: BytesN<32>,
+        state_revision: u64,
+    ) -> BytesN<32> {
+        earnproof_shared::compute_contract_call_receipt_digest(
+            &env,
+            &caller,
+            &operation,
+            &arguments_commitment,
+            result_code,
+            &events_root,
+            state_revision,
+        )
+    }
+
+    /// Returns the immutable quorum and signer digest captured when a schema
+    /// approval proposal was created; later policy changes cannot rewrite it.
+    pub fn get_schema_approval_quorum_snapshot(
+        env: Env,
+        proposal_id: BytesN<32>,
+    ) -> Option<GovernanceApprovalSnapshot> {
+        let proposal = Self::get_critical_action_proposal(env.clone(), proposal_id.clone())?;
+        if !matches!(proposal.action, CriticalAction::SchemaApproval(_)) {
+            return None;
+        }
+        Self::get_critical_action_snapshot(env, proposal_id)
     }
 
     pub fn get_critical_action_policy(env: Env) -> CriticalActionPolicy {

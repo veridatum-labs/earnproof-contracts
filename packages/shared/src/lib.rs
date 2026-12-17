@@ -768,6 +768,47 @@ pub struct GovernanceExecutionReceipt {
     pub receipt_hash: BytesN<32>,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractCallReceiptDigest {
+    pub version: u32,
+    pub caller: Address,
+    pub operation: Symbol,
+    pub arguments_commitment: BytesN<32>,
+    pub result_code: u32,
+    pub events_root: BytesN<32>,
+    pub state_revision: u64,
+    pub digest: BytesN<32>,
+}
+
+pub const CONTRACT_CALL_RECEIPT_DIGEST_VERSION: u32 = 1;
+
+pub fn compute_contract_call_receipt_digest(
+    env: &Env,
+    caller: &Address,
+    operation: &Symbol,
+    arguments_commitment: &BytesN<32>,
+    result_code: u32,
+    events_root: &BytesN<32>,
+    state_revision: u64,
+) -> BytesN<32> {
+    env.crypto()
+        .sha256(
+            &(
+                CONTRACT_CALL_RECEIPT_DIGEST_VERSION,
+                Symbol::new(env, "contract_call_receipt"),
+                caller.clone(),
+                operation.clone(),
+                arguments_commitment.clone(),
+                result_code,
+                events_root.clone(),
+                state_revision,
+            )
+                .to_xdr(env),
+        )
+        .to_bytes()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compute_governance_receipt_hash(
     env: &Env,

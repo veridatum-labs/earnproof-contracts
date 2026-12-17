@@ -2168,6 +2168,40 @@ pub struct UpgradeApproval {
     pub precondition_digest: BytesN<32>,
 }
 
+/// Source-attestation binding captured alongside an upgrade approval.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeSourceAttestation {
+    pub version: u32,
+    pub wasm_hash: BytesN<32>,
+    pub source_attestation_hash: BytesN<32>,
+    pub target_version: u32,
+    pub approved_by: Address,
+    pub approved_at: u32,
+}
+
+/// Immutable build provenance root committed by governance.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BuildProvenanceRoot {
+    pub version: u32,
+    pub source_revision: BytesN<32>,
+    pub build_recipe: BytesN<32>,
+    pub toolchain: BytesN<32>,
+    pub artifact_hash: BytesN<32>,
+    pub root: BytesN<32>,
+    pub committed_at: u32,
+    pub committed_by: Address,
+}
+
+/// Bounded governance proposal discovery result.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GovernanceProposalSummary {
+    pub proposal_id: BytesN<32>,
+    pub proposal: CriticalActionProposal,
+}
+
 /// Upper bound on the number of identifiers a single bounded batch issuer
 /// status query may carry. The limit is enforced before any storage access so
 /// an oversized request cannot force unbounded host work.

@@ -3,7 +3,8 @@
 use earnproof_shared::{
     event_checkpoint, oldest_retained_sequence, AdminTransferState, AdminTransferStatus,
     ConfigChangeCategory, ConfigChangeSummary, ContractError, CriticalAction, CriticalActionPolicy,
-    CriticalActionProposal, DisputeFilingAnchor, DisputeFilingPolicy, EmergencyAction,
+    CriticalActionProposal, GovernanceProposalSummary, BuildProvenanceRoot,
+    UpgradeSourceAttestation, DisputeFilingAnchor, DisputeFilingPolicy, EmergencyAction,
     EmergencyActionProposal, EmergencyFastTrackPolicy, EventDomain, EventSequenceRange,
     GenesisRecord, GovernanceActionDomain, GovernanceApprovalEligibility,
     GovernanceApprovalSnapshot, GovernanceApproverSnapshot, GovernanceApproverVersion, HistoryKind,
@@ -100,6 +101,10 @@ enum DataKey {
     CriticalActionSnapshot(BytesN<32>),
     CriticalApproverSnapshot(BytesN<32>),
     CriticalActionNonce,
+    CriticalActionProposalIndex(u32),
+    CriticalActionProposalCount,
+    UpgradeSourceAttestation(BytesN<32>),
+    BuildProvenanceRoot,
     PauseAcknowledger(Address),
     PauseAcknowledgementHash(BytesN<32>),
     PauseAcknowledgementHistory(u32),
@@ -2393,6 +2398,24 @@ impl ProtocolConfigContract {
         proposal
     }
 
+    /// Removes an unused emergency authorization after its expiry ledger.
+    pub fn expire_emergency_authorization(
+        env: Env,
+        proposal_id: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        let key = DataKey::EmergencyActionProposal(proposal_id);
+        let proposal: EmergencyActionProposal = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::ApprovalProposalNotFound)?;
+        if env.ledger().sequence() < proposal.expires_at {
+            return Err(ContractError::ApprovalProposalExpired);
+        }
+        env.storage().persistent().remove(&key);
+        Ok(())
+    }
+
     pub fn approve_emergency_action(
         env: Env,
         proposal_id: BytesN<32>,
@@ -2557,6 +2580,12 @@ impl ProtocolConfigContract {
         };
         let key = DataKey::CriticalActionProposal(proposal_id.clone());
         env.storage().persistent().set(&key, &proposal);
+        env.storage()
+            .persistent()
+            .set(&DataKey::CriticalActionProposalIndex(nonce), &proposal_id);
+        env.storage()
+            .instance()
+            .set(&DataKey::CriticalActionProposalCount, &nonce);
         let domain_key = DataKey::CriticalActionDomain(proposal_id.clone());
         let domain = GovernanceActionDomain {
             encoding_version: GOVERNANCE_ACTION_HASH_VERSION,
@@ -2628,6 +2657,40 @@ impl ProtocolConfigContract {
             );
         }
         proposal
+    }
+
+    /// Bounded cursor-based discovery of critical governance proposals.
+    pub fn get_governance_proposals(
+        env: Env,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<Vec<GovernanceProposalSummary>, ContractError> {
+        if limit == 0 || limit > 50 {
+            return Err(ContractError::InvalidInput);
+        }
+        let total = env
+            .storage()
+            .instance()
+            .get::<_, u32>(&DataKey::CriticalActionProposalCount)
+            .unwrap_or(0);
+        let mut out = Vec::new(&env);
+        let mut index = cursor.saturating_add(1);
+        while index <= total && out.len() < limit {
+            if let Some(id) = env
+                .storage()
+                .persistent()
+                .get::<_, BytesN<32>>(&DataKey::CriticalActionProposalIndex(index))
+            {
+                if let Some(proposal) = Self::get_critical_action_proposal(env.clone(), id.clone()) {
+                    out.push_back(GovernanceProposalSummary { proposal_id: id, proposal });
+                }
+            }
+            if index == u32::MAX {
+                break;
+            }
+            index += 1;
+        }
+        Ok(out)
     }
 
     /// Returns the domain metadata for a V1 proposal, or `None` for a legacy
@@ -3234,6 +3297,80 @@ impl ProtocolConfigContract {
             .instance()
             .get(&DataKey::ContractVersion)
             .unwrap_or(0)
+    }
+
+    /// Commits the source, recipe, toolchain, and artifact provenance root
+    /// used to produce an approved build.
+    pub fn commit_build_provenance_root(
+        env: Env,
+        source_revision: BytesN<32>,
+        build_recipe: BytesN<32>,
+        toolchain: BytesN<32>,
+        artifact_hash: BytesN<32>,
+    ) -> Result<BuildProvenanceRoot, ContractError> {
+        let admin = Self::get_admin(env.clone())?;
+        Self::require_auth(&admin);
+        let root = env.crypto().sha256(
+            &(
+                Symbol::new(&env, "build_provenance_root"),
+                source_revision.clone(),
+                build_recipe.clone(),
+                toolchain.clone(),
+                artifact_hash.clone(),
+                Self::get_contract_version(env.clone()),
+            )
+                .to_xdr(&env),
+        );
+        let record = BuildProvenanceRoot {
+            version: 1,
+            source_revision,
+            build_recipe,
+            toolchain,
+            artifact_hash,
+            root,
+            committed_at: env.ledger().sequence(),
+            committed_by: admin,
+        };
+        env.storage().persistent().set(&DataKey::BuildProvenanceRoot, &record);
+        Ok(record)
+    }
+
+    pub fn get_build_provenance_root(env: Env) -> Option<BuildProvenanceRoot> {
+        env.storage().persistent().get(&DataKey::BuildProvenanceRoot)
+    }
+
+    /// Records the source attestation hash that an upgrade approval is bound to.
+    pub fn approve_upgrade_with_source_attestation(
+        env: Env,
+        wasm_hash: BytesN<32>,
+        new_version: u32,
+        source_attestation_hash: BytesN<32>,
+    ) -> Result<UpgradeSourceAttestation, ContractError> {
+        if source_attestation_hash == BytesN::from_array(&env, &[0; 32]) {
+            return Err(ContractError::InvalidInput);
+        }
+        Self::approve_upgrade(env.clone(), wasm_hash.clone(), new_version);
+        let admin = Self::get_admin(env.clone())?;
+        let record = UpgradeSourceAttestation {
+            version: 1,
+            wasm_hash: wasm_hash.clone(),
+            source_attestation_hash,
+            target_version: new_version,
+            approved_by: admin,
+            approved_at: env.ledger().sequence(),
+        };
+        env.storage().persistent().set(
+            &DataKey::UpgradeSourceAttestation(wasm_hash),
+            &record,
+        );
+        Ok(record)
+    }
+
+    pub fn get_upgrade_source_attestation(
+        env: Env,
+        wasm_hash: BytesN<32>,
+    ) -> Option<UpgradeSourceAttestation> {
+        env.storage().persistent().get(&DataKey::UpgradeSourceAttestation(wasm_hash))
     }
 
     /// Admin-only: add `wasm_hash` to the upgrade allowlist and record the

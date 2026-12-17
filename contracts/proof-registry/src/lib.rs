@@ -6,6 +6,7 @@
 #[allow(unused_imports)]
 use earnproof_shared::{
     consent_withdrawal_commitment, disclosure_consent_commitment, event_checkpoint,
+    signed_intent_domain, EventAccumulatorCheckpoint,
     is_interface_compatible, AdminTransferState, AdminTransferStatus, ApprovalQuery,
     ApprovalStatus, ArchivedProofRecord, BatchValidationError, BatchValidationReason,
     BatchValidationResult, ConsentWithdrawalRecord, ContractError, DisputeActorClass,
@@ -30,7 +31,7 @@ use earnproof_shared::{
 };
 use soroban_sdk::{
     contract, contractclient, contractevent, contractimpl, contracttype, Address, Bytes, BytesN,
-    Env, Symbol, Vec,
+    Env, Symbol, Vec, xdr::ToXdr,
 };
 
 /// Minimum `issuer-registry` interface version this contract can bind to.
@@ -736,6 +737,40 @@ impl ProofRegistryContract {
             }
             _ => Err(ProofError::UnsupportedEventDomain),
         }
+    }
+
+    /// Returns the domain separator that must prefix signed proof intents.
+    pub fn get_signed_intent_domain(env: Env, operation: Symbol) -> BytesN<32> {
+        signed_intent_domain(
+            &env,
+            InterfaceVersion::new(1, 0, 0),
+            &operation,
+            Self::get_contract_version(env.clone()),
+        )
+    }
+
+    /// Returns a deterministic accumulator anchor for consent withdrawal events.
+    pub fn get_event_accumulator_checkpoint(
+        env: Env,
+        domain: EventDomain,
+    ) -> Result<EventAccumulatorCheckpoint, ProofError> {
+        let range = Self::get_event_sequence_range(env.clone(), domain)?;
+        let accumulator = env.crypto().sha256(
+            &(
+                Symbol::new(&env, "event_accumulator"),
+                env.current_contract_address(),
+                domain,
+                range.latest_emitted,
+                range.checkpoint,
+            )
+                .to_xdr(&env),
+        );
+        Ok(EventAccumulatorCheckpoint {
+            version: earnproof_shared::EVENT_ACCUMULATOR_CHECKPOINT_VERSION,
+            domain,
+            sequence: range.latest_emitted,
+            accumulator,
+        })
     }
 
     fn ensure_not_decommissioned(env: &Env) -> Result<(), ProofError> {

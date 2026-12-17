@@ -1,10 +1,11 @@
 #![no_std]
 
 use earnproof_shared::{
-    event_checkpoint, oldest_retained_sequence, AdminTransferState, AdminTransferStatus,
+    event_checkpoint, oldest_retained_sequence, signed_intent_domain, AdminTransferState, AdminTransferStatus,
     ConfigChangeCategory, ConfigChangeSummary, ContractError, CriticalAction, CriticalActionPolicy,
     CriticalActionProposal, DisputeFilingAnchor, DisputeFilingPolicy, EmergencyAction,
     EmergencyActionProposal, EmergencyFastTrackPolicy, EventDomain, EventSequenceRange,
+    EventAccumulatorCheckpoint,
     GenesisRecord, GovernanceActionDomain, GovernanceApprovalEligibility,
     GovernanceApprovalSnapshot, GovernanceApproverSnapshot, GovernanceApproverVersion, HistoryKind,
     HistoryRetention, HistoryRetentionState, InterfaceVersion, MigrationStatus,
@@ -132,6 +133,21 @@ enum DataKey {
     MigrationFinalCheckpoint,
     /// Governance-triggered invariant audit receipt.
     GovernanceInvariantReceipt(BytesN<32>),
+    /// Monotonic sequence per privileged operation domain.
+    PrivilegedActionSequence(Symbol),
+    /// Pending guardian set and its activation delay.
+    GuardianRotation,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianRotationState {
+    pub version: u32,
+    pub current_guardians: Vec<Address>,
+    pub pending_guardians: Vec<Address>,
+    pub threshold: u32,
+    pub proposed_at: u32,
+    pub activates_at: u32,
 }
 
 // ?? admin transfer events ?????????????????????????????????????????????????????????
@@ -2293,6 +2309,92 @@ impl ProtocolConfigContract {
         Self::emergency_policy(&env)
     }
 
+    /// Returns the domain separator that must prefix every signed intent.
+    pub fn get_signed_intent_domain(env: Env, operation: Symbol) -> BytesN<32> {
+        signed_intent_domain(
+            &env,
+            PROTOCOL_CONFIG_INTERFACE_VERSION,
+            &operation,
+            Self::get_contract_version(env.clone()),
+        )
+    }
+
+    /// Returns and advances the monotonic sequence for a privileged action.
+    pub fn next_privileged_action_sequence(
+        env: Env,
+        domain: Symbol,
+    ) -> Result<u64, ContractError> {
+        let key = DataKey::PrivilegedActionSequence(domain);
+        let next = env
+            .storage()
+            .instance()
+            .get::<_, u64>(&key)
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(ContractError::InvalidState)?;
+        env.storage().instance().set(&key, &next);
+        Ok(next)
+    }
+
+    pub fn get_privileged_action_sequence(env: Env, domain: Symbol) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::PrivilegedActionSequence(domain))
+            .unwrap_or(0)
+    }
+
+    /// Schedules a guardian set change behind an explicit ledger delay.
+    pub fn schedule_guardian_rotation(
+        env: Env,
+        guardians: Vec<Address>,
+        threshold: u32,
+        delay_ledgers: u32,
+    ) -> Result<GuardianRotationState, ContractError> {
+        let admin = Self::get_admin(env.clone())?;
+        Self::require_auth(&admin);
+        if guardians.len() == 0 || threshold == 0 || threshold > guardians.len() || delay_ledgers == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        let current = Self::emergency_policy(&env);
+        let proposed_at = env.ledger().sequence();
+        let activates_at = proposed_at
+            .checked_add(delay_ledgers)
+            .ok_or(ContractError::InvalidTimingConfig)?;
+        let state = GuardianRotationState {
+            version: 1,
+            current_guardians: current.guardians,
+            pending_guardians: guardians,
+            threshold,
+            proposed_at,
+            activates_at,
+        };
+        env.storage().persistent().set(&DataKey::GuardianRotation, &state);
+        Ok(state)
+    }
+
+    pub fn get_guardian_rotation(env: Env) -> Option<GuardianRotationState> {
+        env.storage().persistent().get(&DataKey::GuardianRotation)
+    }
+
+    /// Applies a scheduled guardian rotation only after its activation ledger.
+    pub fn activate_guardian_rotation(env: Env) -> Result<EmergencyFastTrackPolicy, ContractError> {
+        let state = Self::get_guardian_rotation(env.clone()).ok_or(ContractError::InvalidState)?;
+        if env.ledger().sequence() < state.activates_at {
+            return Err(ContractError::InvalidTimingConfig);
+        }
+        let current = Self::emergency_policy(&env);
+        let policy = EmergencyFastTrackPolicy {
+            enabled: current.enabled,
+            threshold: state.threshold,
+            guardians: state.pending_guardians,
+            max_lifetime_ledgers: current.max_lifetime_ledgers,
+        };
+        Self::validate_emergency_policy(&env, &policy)?;
+        env.storage().instance().set(&DataKey::EmergencyFastTrackPolicy, &policy);
+        env.storage().persistent().remove(&DataKey::GuardianRotation);
+        Ok(policy)
+    }
+
     /// Bootstraps the emergency policy. After normal threshold governance is
     /// enabled, updates must use `CriticalAction::EmergencyPolicyUpdate`.
     pub fn set_emergency_policy(
@@ -3212,6 +3314,30 @@ impl ProtocolConfigContract {
             first_retained,
             latest_emitted,
             checkpoint: event_checkpoint(latest_emitted),
+        })
+    }
+
+    /// Returns a deterministic hash anchor for the current event accumulator.
+    pub fn get_event_accumulator_checkpoint(
+        env: Env,
+        domain: EventDomain,
+    ) -> Result<EventAccumulatorCheckpoint, ContractError> {
+        let range = Self::get_event_sequence_range(env.clone(), domain)?;
+        let accumulator = env.crypto().sha256(
+            &(
+                Symbol::new(&env, "event_accumulator"),
+                env.current_contract_address(),
+                domain,
+                range.latest_emitted,
+                range.checkpoint,
+            )
+                .to_xdr(&env),
+        );
+        Ok(EventAccumulatorCheckpoint {
+            version: earnproof_shared::EVENT_ACCUMULATOR_CHECKPOINT_VERSION,
+            domain,
+            sequence: range.latest_emitted,
+            accumulator,
         })
     }
 

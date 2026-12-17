@@ -2,6 +2,7 @@
 
 use earnproof_shared::{
     AdminTransferState, AdminTransferStatus, CompromisedSigningKeyRecord, ContractError,
+    signed_intent_domain,
     GenesisRecord, GovernanceAssignmentState, GovernanceRole, GovernanceRoleAssignment,
     GovernanceRoleState, InterfaceVersion, IssuerAssuranceLevelCommitment, IssuerError,
     IssuerPolicyCommitments, IssuerQueryStatus, IssuerRecord, IssuerRevocationResult,
@@ -20,7 +21,7 @@ use earnproof_shared::{
     INVARIANT_STATUS_BLOCKED, INVARIANT_CHECKPOINT_BUFFER_SIZE,
     compute_invariant_checkpoint_receipt_hash, InvariantCheckpointReceipt,
 };
-use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, BytesN, Env, Vec};
+use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, BytesN, Env, Symbol, Vec};
 
 const ISSUER_ROTATION_EXPIRY_LEDGERS: u32 = 518_400;
 const MAX_BULK_SUSPENSION_BATCH: u32 = 20;
@@ -2911,6 +2912,16 @@ impl IssuerRegistryContract {
             .instance()
             .get(&DataKey::ContractVersion)
             .unwrap_or(0)
+    }
+
+    /// Returns the domain separator that must prefix signed issuer intents.
+    pub fn get_signed_intent_domain(env: Env, operation: Symbol) -> BytesN<32> {
+        signed_intent_domain(
+            &env,
+            ISSUER_REGISTRY_INTERFACE_VERSION,
+            &operation,
+            Self::get_contract_version(env.clone()),
+        )
     }
 
     pub fn get_migration_status(env: Env) -> Option<MigrationStatus> {

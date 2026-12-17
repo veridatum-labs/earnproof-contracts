@@ -1973,6 +1973,38 @@ pub const EVENT_RANGE_VERSION: u32 = 1;
 /// Spacing between reported checkpoint sequences.
 pub const EVENT_CHECKPOINT_INTERVAL: u64 = 16;
 
+/// Stable accumulator checkpoint exposed to indexers for privileged/event streams.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EventAccumulatorCheckpoint {
+    pub version: u32,
+    pub domain: EventDomain,
+    pub sequence: u64,
+    pub accumulator: BytesN<32>,
+}
+
+pub const EVENT_ACCUMULATOR_CHECKPOINT_VERSION: u32 = 1;
+
+/// Domain-separates every signed intent by contract, interface, operation, and
+/// deployed contract version. Callers can include this value in signatures.
+pub fn signed_intent_domain(
+    env: &Env,
+    interface_version: InterfaceVersion,
+    operation: &Symbol,
+    contract_version: u32,
+) -> BytesN<32> {
+    env.crypto().sha256(
+        &(
+            Symbol::new(env, "earnproof_signed_intent"),
+            env.current_contract_address(),
+            interface_version,
+            operation.clone(),
+            contract_version,
+        )
+            .to_xdr(env),
+    )
+}
+
 /// Event domains for which a contract reports a sequence range. Every event
 /// in a domain advances that domain's sequence by exactly one, in the same
 /// transaction, so a rolled-back transaction advances nothing.

@@ -20,7 +20,7 @@ use earnproof_shared::{
     INVARIANT_STATUS_BLOCKED, INVARIANT_CHECKPOINT_BUFFER_SIZE,
     compute_invariant_checkpoint_receipt_hash, InvariantCheckpointReceipt,
 };
-use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, BytesN, Env, Vec};
+use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, BytesN, Env, Symbol, Vec};
 
 const ISSUER_ROTATION_EXPIRY_LEDGERS: u32 = 518_400;
 const MAX_BULK_SUSPENSION_BATCH: u32 = 20;
@@ -1022,6 +1022,16 @@ impl IssuerRegistryContract {
             ISSUER_REGISTRY_INTERFACE_VERSION,
             Self::get_contract_version(env),
             ISSUER_REGISTRY_CAPABILITIES,
+        )
+    }
+
+    pub fn get_nonce_domain(env: Env, operation: Symbol) -> BytesN<32> {
+        earnproof_shared::nonce_domain(
+            &env,
+            &env.current_contract_address(),
+            ISSUER_REGISTRY_INTERFACE_VERSION,
+            &operation,
+            Self::get_contract_version(env),
         )
     }
 

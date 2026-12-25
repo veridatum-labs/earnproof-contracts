@@ -420,10 +420,20 @@ mod tests {
             CapabilityTransition::BreakingEvidenceRequired
         );
         assert!(!capability_transition_is_allowed(
-            1, previous, 2, removed_required, required, false
+            1,
+            previous,
+            2,
+            removed_required,
+            required,
+            false
         ));
         assert!(capability_transition_is_allowed(
-            1, previous, 2, removed_required, required, true
+            1,
+            previous,
+            2,
+            removed_required,
+            required,
+            true
         ));
         assert_eq!(
             classify_capability_transition(1, previous, 1, removed_required, required),

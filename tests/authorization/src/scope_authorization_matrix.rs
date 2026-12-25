@@ -37,18 +37,18 @@ fn set_scoped_pause_registration_requires_admin() {
     let non_admin = Address::generate(&d.env);
 
     // Missing auth: should fail
-    let result_missing = d
-        .config
-        .try_set_scoped_pause(&non_admin, &PauseScope::Registration, &true);
+    let result_missing =
+        d.config
+            .try_set_scoped_pause(&non_admin, &PauseScope::Registration, &true);
     assert!(
         result_missing.is_err(),
         "set_scoped_pause without auth should fail"
     );
 
     // Authorized: should succeed
-    let result_authorized = d
-        .config
-        .try_set_scoped_pause(&d.admin, &PauseScope::Registration, &true);
+    let result_authorized =
+        d.config
+            .try_set_scoped_pause(&d.admin, &PauseScope::Registration, &true);
     assert!(
         result_authorized.is_ok(),
         "set_scoped_pause with admin auth should succeed"
@@ -72,7 +72,9 @@ fn set_scoped_pause_updates_requires_admin() {
     );
 
     // Authorized: should succeed
-    let result_authorized = d.config.try_set_scoped_pause(&d.admin, &PauseScope::Updates, &true);
+    let result_authorized = d
+        .config
+        .try_set_scoped_pause(&d.admin, &PauseScope::Updates, &true);
     assert!(
         result_authorized.is_ok(),
         "set_scoped_pause with admin auth should succeed"
@@ -96,9 +98,9 @@ fn set_scoped_pause_revocation_requires_admin() {
     );
 
     // Authorized: should succeed
-    let result_authorized =
-        d.config
-            .try_set_scoped_pause(&d.admin, &PauseScope::Revocation, &true);
+    let result_authorized = d
+        .config
+        .try_set_scoped_pause(&d.admin, &PauseScope::Revocation, &true);
     assert!(
         result_authorized.is_ok(),
         "set_scoped_pause with admin auth should succeed"
@@ -122,9 +124,9 @@ fn set_scoped_pause_upgrades_requires_admin() {
     );
 
     // Authorized: should succeed
-    let result_authorized =
-        d.config
-            .try_set_scoped_pause(&d.admin, &PauseScope::Upgrades, &true);
+    let result_authorized = d
+        .config
+        .try_set_scoped_pause(&d.admin, &PauseScope::Upgrades, &true);
     assert!(
         result_authorized.is_ok(),
         "set_scoped_pause with admin auth should succeed"
@@ -148,9 +150,9 @@ fn set_scoped_pause_disputes_requires_admin() {
     );
 
     // Authorized: should succeed
-    let result_authorized =
-        d.config
-            .try_set_scoped_pause(&d.admin, &PauseScope::Disputes, &true);
+    let result_authorized = d
+        .config
+        .try_set_scoped_pause(&d.admin, &PauseScope::Disputes, &true);
     assert!(
         result_authorized.is_ok(),
         "set_scoped_pause with admin auth should succeed"
@@ -169,11 +171,18 @@ fn proof_registry_pause_scope_requires_admin() {
     let non_admin = Address::generate(&d.env);
 
     // Missing auth: should fail
-    let result_missing = d.proofs.try_pause_scope(&non_admin, &PauseScope::Registration);
-    assert!(result_missing.is_err(), "pause_scope without auth should fail");
+    let result_missing = d
+        .proofs
+        .try_pause_scope(&non_admin, &PauseScope::Registration);
+    assert!(
+        result_missing.is_err(),
+        "pause_scope without auth should fail"
+    );
 
     // Authorized: should succeed
-    let result_authorized = d.proofs.try_pause_scope(&d.admin, &PauseScope::Registration);
+    let result_authorized = d
+        .proofs
+        .try_pause_scope(&d.admin, &PauseScope::Registration);
     assert!(
         result_authorized.is_ok(),
         "pause_scope with admin auth should succeed"
@@ -300,7 +309,9 @@ fn approve_emergency_action_requires_current_guardian() {
     );
 
     // Guardian1: should succeed
-    let result_guardian1 = d.config.try_approve_emergency_action(&proposal_id, &guardian1);
+    let result_guardian1 = d
+        .config
+        .try_approve_emergency_action(&proposal_id, &guardian1);
     assert!(
         result_guardian1.is_ok(),
         "approve_emergency_action by valid guardian should succeed"
@@ -358,14 +369,18 @@ fn proof_registry_pause_scope_uses_protocol_admin() {
 
     // Attempt pause_scope with non-admin in proof-registry
     // This should fail because proof-registry delegates to protocol-config's admin
-    let result = d.proofs.try_pause_scope(&non_admin, &PauseScope::Registration);
+    let result = d
+        .proofs
+        .try_pause_scope(&non_admin, &PauseScope::Registration);
     assert!(
         result.is_err(),
         "pause_scope by non-admin should fail even in proof-registry"
     );
 
     // Attempt with protocol-config's admin
-    let result_admin = d.proofs.try_pause_scope(&d.admin, &PauseScope::Registration);
+    let result_admin = d
+        .proofs
+        .try_pause_scope(&d.admin, &PauseScope::Registration);
     assert!(
         result_admin.is_ok(),
         "pause_scope by admin should succeed in proof-registry"
@@ -390,7 +405,10 @@ fn set_scoped_pause_unauthorized_no_state_change() {
         .try_is_scope_paused(&PauseScope::Registration)
         .map(|_| true)
         .unwrap_or(false);
-    assert!(!initial_state, "Registration should initially not be paused");
+    assert!(
+        !initial_state,
+        "Registration should initially not be paused"
+    );
 
     // Attempt unauthorized pause
     let _ = d

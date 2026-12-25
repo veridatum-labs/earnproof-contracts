@@ -69,7 +69,12 @@ fn retired_key_history_is_bounded_and_unknown_key_is_atomic() {
         Err(Ok(IssuerError::BatchTooLarge))
     );
     assert_eq!(
-        client.try_mark_key_compromised_with_reason(&issuer_id, &hash(&env, 10), &1, &hash(&env, 11)),
+        client.try_mark_key_compromised_with_reason(
+            &issuer_id,
+            &hash(&env, 10),
+            &1,
+            &hash(&env, 11)
+        ),
         Err(Ok(IssuerError::InvalidTransition))
     );
     assert_eq!(

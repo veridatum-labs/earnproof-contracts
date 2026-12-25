@@ -16,9 +16,7 @@ use crate::harness::{hash, issuer_id_hash, Deployment, APPROVED_SCHEMA};
 use soroban_sdk::testutils::{Address as _, Ledger as _};
 use soroban_sdk::{Address, BytesN, Env};
 
-use shared::{
-    ContractError, EmergencyAction, PauseScope,
-};
+use shared::{ContractError, EmergencyAction, PauseScope};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Scope Escalation Prevention: Proposal Validation
@@ -31,7 +29,8 @@ fn scoped_pause_global_rejected() {
     let d = Deployment::new();
 
     // Enable emergency policy
-    d.config.set_emergency_policy(&d.admin, &true, &1, &0, &vec!(&d.env, d.admin.clone()));
+    d.config
+        .set_emergency_policy(&d.admin, &true, &1, &0, &vec![&d.env, d.admin.clone()]);
 
     // Attempt to propose ScopedPause(Global) — must be rejected
     let result = d.config.try_propose_emergency_action(
@@ -50,7 +49,8 @@ fn scoped_pause_global_rejected() {
 #[test]
 fn scoped_pause_valid_scopes_accepted() {
     let d = Deployment::new();
-    d.config.set_emergency_policy(&d.admin, &true, &1, &0, &vec!(&d.env, d.admin.clone()));
+    d.config
+        .set_emergency_policy(&d.admin, &true, &1, &0, &vec![&d.env, d.admin.clone()]);
 
     let scopes = vec![
         &d.env,
@@ -68,7 +68,11 @@ fn scoped_pause_valid_scopes_accepted() {
             &100,
             &d.admin,
         );
-        assert!(result.is_ok(), "ScopedPause({:?}) should be accepted", scope);
+        assert!(
+            result.is_ok(),
+            "ScopedPause({:?}) should be accepted",
+            scope
+        );
     }
 }
 
@@ -77,7 +81,8 @@ fn scoped_pause_valid_scopes_accepted() {
 #[test]
 fn scoped_pause_zero_reason_commitment_rejected() {
     let d = Deployment::new();
-    d.config.set_emergency_policy(&d.admin, &true, &1, &0, &vec!(&d.env, d.admin.clone()));
+    d.config
+        .set_emergency_policy(&d.admin, &true, &1, &0, &vec![&d.env, d.admin.clone()]);
 
     let result = d.config.try_propose_emergency_action(
         &EmergencyAction::ScopedPause(PauseScope::Registration),
@@ -103,7 +108,8 @@ fn registration_pause_does_not_contain_updates() {
     let proof_id = d.register_proof(0x11);
 
     // Enable emergency policy and pause Registration scope only
-    d.config.set_emergency_policy(&d.admin, &true, &1, &0, &vec!(&d.env, d.admin.clone()));
+    d.config
+        .set_emergency_policy(&d.admin, &true, &1, &0, &vec![&d.env, d.admin.clone()]);
 
     let proposal_id = d
         .config
@@ -123,7 +129,9 @@ fn registration_pause_does_not_contain_updates() {
 
     // Verify: Registration pause is active
     assert!(
-        d.config.try_is_scope_paused(&PauseScope::Registration).is_ok(),
+        d.config
+            .try_is_scope_paused(&PauseScope::Registration)
+            .is_ok(),
         "Registration scope should be paused"
     );
 
@@ -140,11 +148,9 @@ fn registration_pause_does_not_contain_updates() {
 
     // Attempt update operations — should succeed
     let update_hash = hash(&d.env, 0xAA);
-    let result = d.proofs.try_update_proof_hash(
-        &proof_id,
-        &update_hash,
-        &d.issuer,
-    );
+    let result = d
+        .proofs
+        .try_update_proof_hash(&proof_id, &update_hash, &d.issuer);
     assert!(
         result.is_ok(),
         "Update should succeed when only Registration is paused"
@@ -158,7 +164,8 @@ fn updates_pause_does_not_contain_registration() {
     let d = Deployment::new();
 
     // Enable emergency policy and pause Updates scope only
-    d.config.set_emergency_policy(&d.admin, &true, &1, &0, &vec!(&d.env, d.admin.clone()));
+    d.config
+        .set_emergency_policy(&d.admin, &true, &1, &0, &vec![&d.env, d.admin.clone()]);
 
     let proposal_id = d
         .config
@@ -214,7 +221,8 @@ fn revocation_pause_independent_of_registration() {
     let d = Deployment::new();
 
     // Enable emergency policy and pause Revocation scope
-    d.config.set_emergency_policy(&d.admin, &true, &1, &0, &vec!(&d.env, d.admin.clone()));
+    d.config
+        .set_emergency_policy(&d.admin, &true, &1, &0, &vec![&d.env, d.admin.clone()]);
 
     let proposal_id = d
         .config
@@ -233,7 +241,9 @@ fn revocation_pause_independent_of_registration() {
 
     // Verify: Revocation scope is paused
     assert!(
-        d.config.try_is_scope_paused(&PauseScope::Revocation).is_ok(),
+        d.config
+            .try_is_scope_paused(&PauseScope::Revocation)
+            .is_ok(),
         "Revocation scope should be paused"
     );
 
@@ -274,7 +284,8 @@ fn global_pause_fallback_covers_registration() {
     let d = Deployment::new();
 
     // Enable emergency policy and pause Global scope
-    d.config.set_emergency_policy(&d.admin, &true, &1, &0, &vec!(&d.env, d.admin.clone()));
+    d.config
+        .set_emergency_policy(&d.admin, &true, &1, &0, &vec![&d.env, d.admin.clone()]);
 
     let proposal_id = d
         .config
@@ -310,7 +321,8 @@ fn global_pause_fallback_covers_updates() {
     let d = Deployment::new();
 
     // Enable emergency policy and pause Global scope
-    d.config.set_emergency_policy(&d.admin, &true, &1, &0, &vec!(&d.env, d.admin.clone()));
+    d.config
+        .set_emergency_policy(&d.admin, &true, &1, &0, &vec![&d.env, d.admin.clone()]);
 
     let proposal_id = d
         .config
@@ -346,7 +358,8 @@ fn global_pause_no_fallback_to_revocation() {
     let d = Deployment::new();
 
     // Enable emergency policy and pause Global scope
-    d.config.set_emergency_policy(&d.admin, &true, &1, &0, &vec!(&d.env, d.admin.clone()));
+    d.config
+        .set_emergency_policy(&d.admin, &true, &1, &0, &vec![&d.env, d.admin.clone()]);
 
     let proposal_id = d
         .config
@@ -382,7 +395,8 @@ fn global_pause_no_fallback_to_upgrades() {
     let d = Deployment::new();
 
     // Enable emergency policy and pause Global scope
-    d.config.set_emergency_policy(&d.admin, &true, &1, &0, &vec!(&d.env, d.admin.clone()));
+    d.config
+        .set_emergency_policy(&d.admin, &true, &1, &0, &vec![&d.env, d.admin.clone()]);
 
     let proposal_id = d
         .config
@@ -418,7 +432,8 @@ fn global_pause_no_fallback_to_disputes() {
     let d = Deployment::new();
 
     // Enable emergency policy and pause Global scope
-    d.config.set_emergency_policy(&d.admin, &true, &1, &0, &vec!(&d.env, d.admin.clone()));
+    d.config
+        .set_emergency_policy(&d.admin, &true, &1, &0, &vec![&d.env, d.admin.clone()]);
 
     let proposal_id = d
         .config
@@ -464,7 +479,8 @@ fn limited_guardian_cannot_escalate_scope() {
     guardians.push_back(registration_guardian.clone());
 
     // Enable emergency policy with two guardians
-    d.config.set_emergency_policy(&d.admin, &true, &2, &0, &guardians);
+    d.config
+        .set_emergency_policy(&d.admin, &true, &2, &0, &guardians);
 
     // Limited guardian attempts to propose a different scope pause
     // (This tests that even with guardian role, scope cannot be escalated)
@@ -493,7 +509,8 @@ fn multiple_guardians_cannot_escalate_scope() {
     guardians.push_back(guardian2.clone());
 
     // Enable emergency policy requiring 3 approvals
-    d.config.set_emergency_policy(&d.admin, &true, &3, &0, &guardians);
+    d.config
+        .set_emergency_policy(&d.admin, &true, &3, &0, &guardians);
 
     // Attempt to propose ScopedPause(Global) — must fail regardless of approvals
     let result = d.config.try_propose_emergency_action(
@@ -614,7 +631,8 @@ fn unpause_scope_isolation() {
     let d = Deployment::new();
 
     // Enable emergency policy
-    d.config.set_emergency_policy(&d.admin, &true, &1, &0, &vec!(&d.env, d.admin.clone()));
+    d.config
+        .set_emergency_policy(&d.admin, &true, &1, &0, &vec![&d.env, d.admin.clone()]);
 
     // Pause two scopes
     let prop1 = d
@@ -637,14 +655,10 @@ fn unpause_scope_isolation() {
         )
         .unwrap();
 
-    d.config
-        .approve_emergency_action(&prop1, &d.admin)
-        .unwrap();
+    d.config.approve_emergency_action(&prop1, &d.admin).unwrap();
     d.config.execute_emergency_action(&prop1).unwrap();
 
-    d.config
-        .approve_emergency_action(&prop2, &d.admin)
-        .unwrap();
+    d.config.approve_emergency_action(&prop2, &d.admin).unwrap();
     d.config.execute_emergency_action(&prop2).unwrap();
 
     // Unpause Registration via set_scoped_pause
@@ -687,7 +701,10 @@ fn proof_registry_pause_scope_respects_boundary() {
         .try_is_scope_paused(&PauseScope::Registration)
         .map(|_| true)
         .unwrap_or(false);
-    assert!(reg_paused, "Registration should be paused via proof registry");
+    assert!(
+        reg_paused,
+        "Registration should be paused via proof registry"
+    );
 
     // Verify: Updates is NOT paused
     let upd_paused = d
@@ -748,7 +765,10 @@ fn set_scoped_pause_admin_only() {
         .config
         .try_set_scoped_pause(&unauthorized, &PauseScope::Registration, &true);
 
-    assert!(result.is_err(), "Non-admin should not be able to set scoped pause");
+    assert!(
+        result.is_err(),
+        "Non-admin should not be able to set scoped pause"
+    );
 }
 
 /// Authorization: Only admin can propose emergency action
@@ -791,7 +811,8 @@ fn propose_emergency_action_admin_or_guardian_only() {
 fn multiple_scope_pauses_independent() {
     let d = Deployment::new();
 
-    d.config.set_emergency_policy(&d.admin, &true, &1, &0, &vec!(&d.env, d.admin.clone()));
+    d.config
+        .set_emergency_policy(&d.admin, &true, &1, &0, &vec![&d.env, d.admin.clone()]);
 
     // Pause Registration, Updates, and Revocation
     let scopes_to_pause = vec![
@@ -812,9 +833,7 @@ fn multiple_scope_pauses_independent() {
             )
             .unwrap();
 
-        d.config
-            .approve_emergency_action(&prop, &d.admin)
-            .unwrap();
+        d.config.approve_emergency_action(&prop, &d.admin).unwrap();
         d.config.execute_emergency_action(&prop).unwrap();
     }
 
@@ -836,11 +855,7 @@ fn multiple_scope_pauses_independent() {
             .try_is_scope_paused(scope)
             .map(|_| true)
             .unwrap_or(false);
-        assert!(
-            !is_paused,
-            "Scope {:?} should NOT be paused",
-            scope
-        );
+        assert!(!is_paused, "Scope {:?} should NOT be paused", scope);
     }
 }
 
@@ -867,9 +882,7 @@ fn scope_pauses_survive_policy_changes() {
         )
         .unwrap();
 
-    d.config
-        .approve_emergency_action(&prop, &d.admin)
-        .unwrap();
+    d.config.approve_emergency_action(&prop, &d.admin).unwrap();
     d.config.execute_emergency_action(&prop).unwrap();
 
     // Change policy

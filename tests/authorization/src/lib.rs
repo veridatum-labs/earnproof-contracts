@@ -44,9 +44,9 @@ mod enumeration;
 #[cfg(test)]
 mod probe;
 
+mod depth_boundaries;
 #[cfg(test)]
 mod scope_authorization_matrix;
-mod depth_boundaries;
 
 #[cfg(test)]
 mod principal_parity;

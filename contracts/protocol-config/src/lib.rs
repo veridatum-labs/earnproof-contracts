@@ -3,7 +3,7 @@
 use earnproof_shared::{
     UPGRADE_TIMELOCK_LEDGERS,
     UPGRADE_APPROVAL_EXPIRY_LEDGERS,
-    
+
     deadlines::is_reached,
     build_feature_flags, build_features, BuildFeatures,
     event_checkpoint, oldest_retained_sequence, signed_intent_domain, AdminTransferState, AdminTransferStatus,
@@ -192,6 +192,8 @@ enum DataKey {
     PrivilegedActionSequence(Symbol),
     /// Pending guardian set and its activation delay.
     GuardianRotation,
+    /// Ledger at which the last guardian rotation was activated.
+    LastGuardianRotationLedger,
     /// Timing metadata bound to a particular approved WASM hash.
     UpgradeApproval(BytesN<32>),
     /// Per-contract storage rent budget configuration (issue #423)
@@ -2614,6 +2616,16 @@ impl ProtocolConfigContract {
         if guardians.len() == 0 || threshold == 0 || threshold > guardians.len() || delay_ledgers == 0 {
             return Err(ContractError::InvalidInput);
         }
+        
+        // Enforce cooldown between successive guardian rotations
+        if let Some(last_rotation_ledger) = env.storage().instance().get::<_, u32>(&DataKey::LastGuardianRotationLedger) {
+            let current_ledger = env.ledger().sequence();
+            let elapsed = current_ledger.saturating_sub(last_rotation_ledger);
+            if elapsed < earnproof_shared::GUARDIAN_ROTATION_COOLDOWN_LEDGERS {
+                return Err(ContractError::InvalidTimingConfig);
+            }
+        }
+        
         let current = Self::emergency_policy(&env);
         let proposed_at = env.ledger().sequence();
         let activates_at = proposed_at
@@ -2651,6 +2663,10 @@ impl ProtocolConfigContract {
         Self::validate_emergency_policy(&env, &policy)?;
         env.storage().instance().set(&DataKey::EmergencyFastTrackPolicy, &policy);
         env.storage().persistent().remove(&DataKey::GuardianRotation);
+        
+        // Record the activation ledger for cooldown enforcement
+        env.storage().instance().set(&DataKey::LastGuardianRotationLedger, &env.ledger().sequence());
+        
         Ok(policy)
     }
 

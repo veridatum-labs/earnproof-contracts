@@ -18,9 +18,8 @@
 //! authority" an executable claim.
 
 use earnproof_shared::{
-    GovernanceRole, GovernanceRoleAssignment, RoleAssignmentListResponse,
-    DEFAULT_QUERY_LIMIT, MAX_GOVERNANCE_ROLE_ASSIGNMENTS_PER_ROLE, MAX_GOVERNANCE_ROLES_PER_PRINCIPAL,
-    MAX_QUERY_LIMIT,
+    GovernanceRole, GovernanceRoleAssignment, RoleAssignmentListResponse, DEFAULT_QUERY_LIMIT,
+    MAX_GOVERNANCE_ROLES_PER_PRINCIPAL, MAX_GOVERNANCE_ROLE_ASSIGNMENTS_PER_ROLE, MAX_QUERY_LIMIT,
 };
 use soroban_sdk::testutils::{Address as _, Ledger as _};
 use soroban_sdk::{Address, IntoVal, Symbol};
@@ -164,18 +163,10 @@ fn a_grant_for_one_role_does_not_appear_under_another() {
 fn pagination_visits_every_assignment_once() {
     let deployment = Deployment::new();
     let now = deployment.env.ledger().sequence();
-    let holders: std::vec::Vec<Address> = (0..5)
-        .map(|_| Address::generate(&deployment.env))
-        .collect();
+    let holders: std::vec::Vec<Address> =
+        (0..5).map(|_| Address::generate(&deployment.env)).collect();
     for (index, holder) in holders.iter().enumerate() {
-        grant(
-            &deployment,
-            ROLE,
-            holder,
-            now,
-            None,
-            0xB0 + index as u8,
-        );
+        grant(&deployment, ROLE, holder, now, None, 0xB0 + index as u8);
     }
 
     let mut seen: std::vec::Vec<Address> = std::vec::Vec::new();
@@ -185,7 +176,10 @@ fn pagination_visits_every_assignment_once() {
         if page.assignments.is_empty() {
             break;
         }
-        assert!(page.assignments.len() <= 2, "a page never exceeds the limit");
+        assert!(
+            page.assignments.len() <= 2,
+            "a page never exceeds the limit"
+        );
         for entry in page.assignments.iter() {
             assert!(
                 !seen.contains(&entry.principal),
@@ -193,7 +187,13 @@ fn pagination_visits_every_assignment_once() {
             );
             seen.push(entry.principal.clone());
         }
-        cursor = Some(page.assignments.get(page.assignments.len() - 1).unwrap().principal.clone());
+        cursor = Some(
+            page.assignments
+                .get(page.assignments.len() - 1)
+                .unwrap()
+                .principal
+                .clone(),
+        );
     }
     assert_eq!(seen, holders);
 }
@@ -205,14 +205,7 @@ fn a_repeated_grant_replaces_the_assignment_instead_of_duplicating_it() {
     let now = deployment.env.ledger().sequence();
 
     grant(&deployment, ROLE, &holder, now, None, 0xC1);
-    grant(
-        &deployment,
-        ROLE,
-        &holder,
-        now,
-        Some(now + 500),
-        0xC2,
-    );
+    grant(&deployment, ROLE, &holder, now, Some(now + 500), 0xC2);
 
     let by_role = role_page(&deployment, ROLE, None, None);
     assert_eq!(by_role.assignments.len(), 1);
@@ -255,14 +248,14 @@ fn a_pending_grant_is_listed_as_recent_but_not_as_active() {
         "set_role_activation_delay",
         (&ROLE, &10_u32).into_val(&deployment.env),
     );
-    deployment
-        .issuers
-        .set_role_activation_delay(&ROLE, &10);
+    deployment.issuers.set_role_activation_delay(&ROLE, &10);
 
     grant(&deployment, ROLE, &holder, now, None, 0xE1);
 
     assert!(
-        role_page(&deployment, ROLE, None, None).assignments.is_empty(),
+        role_page(&deployment, ROLE, None, None)
+            .assignments
+            .is_empty(),
         "a grant that is not in force is not an active assignment"
     );
     assert_eq!(
@@ -290,11 +283,15 @@ fn an_assignment_is_active_up_to_the_ledger_before_its_expiry() {
 
     deployment.env.ledger().set_sequence_number(expiry);
     assert!(
-        role_page(&deployment, ROLE, None, None).assignments.is_empty(),
+        role_page(&deployment, ROLE, None, None)
+            .assignments
+            .is_empty(),
         "the assignment lapses on its expiry ledger"
     );
     assert!(
-        recent_page(&deployment, ROLE, None, None).assignments.is_empty(),
+        recent_page(&deployment, ROLE, None, None)
+            .assignments
+            .is_empty(),
         "an expired assignment is not listed as a recent grant either"
     );
 }
@@ -312,14 +309,15 @@ fn an_expired_assignment_authorizes_nothing() {
     // The holder is named in the registry, and the role is not in force. The
     // call the role would authorize must still be rejected.
     assert_eq!(
-        deployment
-            .issuers
-            .governance_role_state(&ROLE, &holder),
+        deployment.issuers.governance_role_state(&ROLE, &holder),
         earnproof_shared::GovernanceRoleState::Expired
     );
-    let outcome = deployment
-        .issuers
-        .try_suspend_issuer_by_role(&hash(&deployment.env, 0x12), &deployment.issuer_id, &hash(&deployment.env, 0x13), &holder);
+    let outcome = deployment.issuers.try_suspend_issuer_by_role(
+        &hash(&deployment.env, 0x12),
+        &deployment.issuer_id,
+        &hash(&deployment.env, 0x13),
+        &holder,
+    );
     assert!(outcome.is_err(), "an expired role authorizes nothing");
 }
 
@@ -370,9 +368,7 @@ fn an_expired_assignment_is_swept_out_of_the_indexes() {
     // The assignment record is kept: the historical fact that the role was
     // held does not change because the index was swept.
     assert_eq!(
-        deployment
-            .issuers
-            .governance_role_state(&ROLE, &holder),
+        deployment.issuers.governance_role_state(&ROLE, &holder),
         earnproof_shared::GovernanceRoleState::Expired
     );
 }
@@ -398,15 +394,13 @@ fn an_assignment_predating_the_indexes_is_migrated_into_them() {
         holder.clone(),
     );
     deployment.env.as_contract(&deployment.issuers_address, || {
-        deployment
-            .env
-            .storage()
-            .persistent()
-            .set(&key, &assignment);
+        deployment.env.storage().persistent().set(&key, &assignment);
     });
 
     assert!(
-        role_page(&deployment, ROLE, None, None).assignments.is_empty(),
+        role_page(&deployment, ROLE, None, None)
+            .assignments
+            .is_empty(),
         "an unindexed assignment is not enumerated"
     );
 
@@ -419,7 +413,10 @@ fn an_assignment_predating_the_indexes_is_migrated_into_them() {
     );
     assert!(deployment.issuers.migrate_role_assignment(&ROLE, &holder));
 
-    assert_eq!(role_page(&deployment, ROLE, None, None).assignments.len(), 1);
+    assert_eq!(
+        role_page(&deployment, ROLE, None, None).assignments.len(),
+        1
+    );
 
     // The migration is idempotent: a second call changes nothing.
     authorize(
@@ -430,7 +427,10 @@ fn an_assignment_predating_the_indexes_is_migrated_into_them() {
         (&ROLE, &holder).into_val(&deployment.env),
     );
     assert!(!deployment.issuers.migrate_role_assignment(&ROLE, &holder));
-    assert_eq!(role_page(&deployment, ROLE, None, None).assignments.len(), 1);
+    assert_eq!(
+        role_page(&deployment, ROLE, None, None).assignments.len(),
+        1
+    );
 }
 
 #[test]
@@ -452,13 +452,10 @@ fn the_role_index_refuses_to_grow_past_its_bound() {
         "grant_governance_role",
         (&proposal_id, &ROLE, &overflow, &now, &None::<u32>).into_val(&deployment.env),
     );
-    let outcome = deployment.issuers.try_grant_governance_role(
-        &proposal_id,
-        &ROLE,
-        &overflow,
-        &now,
-        &None,
-    );
+    let outcome =
+        deployment
+            .issuers
+            .try_grant_governance_role(&proposal_id, &ROLE, &overflow, &now, &None);
     assert!(outcome.is_err(), "the role index is bounded");
 
     // The rejected grant left no trace: the assignment was not written.
@@ -494,13 +491,10 @@ fn the_principal_index_refuses_to_grow_past_its_bound() {
             "grant_governance_role",
             (&proposal_id, role, &holder, &now, &None::<u32>).into_val(&deployment.env),
         );
-        let outcome = deployment.issuers.try_grant_governance_role(
-            &proposal_id,
-            role,
-            &holder,
-            &now,
-            &None,
-        );
+        let outcome =
+            deployment
+                .issuers
+                .try_grant_governance_role(&proposal_id, role, &holder, &now, &None);
         if index < MAX_GOVERNANCE_ROLES_PER_PRINCIPAL as usize {
             assert!(outcome.is_ok(), "role {index} should fit");
         } else {
@@ -569,7 +563,10 @@ fn enumerating_an_assignment_does_not_confer_its_authority() {
     // The holder is listed, so the listing tells an administrator that the
     // address exists. It does not let that address act: the call still
     // demands the holder's own signature.
-    assert_eq!(role_page(&deployment, ROLE, None, None).assignments.len(), 1);
+    assert_eq!(
+        role_page(&deployment, ROLE, None, None).assignments.len(),
+        1
+    );
 
     let outcome = deployment.issuers.try_suspend_issuer_by_role(
         &hash(&deployment.env, 0x72),

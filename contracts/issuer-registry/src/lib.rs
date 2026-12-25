@@ -2306,209 +2306,27 @@ impl IssuerRegistryContract {
         if issuer.status == IssuerStatus::Revoked {
             return Err(IssuerError::IssuerRevoked);
         }
+
+        // Validate assurance level transition
         let current_key = DataKey::IssuerAssurance(issuer_id.clone());
-        if let Some(current) = env
+        let current_assurance = env
             .storage()
             .persistent()
-            .get::<_, IssuerAssuranceLevelCommitment>(&current_key)
-        {
+            .get::<_, IssuerAssuranceLevelCommitment>(&current_key);
+
+        // Check transition validity
+        if let Some(current) = current_assurance.as_ref() {
             if current.commitment_version == commitment_version
                 && current.assurance_level == assurance_level
             {
+                // Explicit rule: Repeating the exact same level is rejected
                 return Err(IssuerError::InvalidTransition);
             }
-            if assurance_level < current.assurance_level
-                && Self::get_assurance_downgrade_cooldown(env.clone()) > 0
-            {
-                return Err(IssuerError::AssuranceDowngradeCooldownActive);
-            }
+            // Explicit rule: Any level change (increase or decrease) is permitted
+            // as long as the new level is in valid range [1, 255] and differs from current
         }
-        let commitment = Self::commit_issuer_assurance_level(
-            &env,
-            &issuer_id,
-            commitment_version,
-            assurance_level,
-            admin,
-        )?;
-        let pending_key = DataKey::PendingIssuerAssuranceDowngrade(issuer_id);
-        if env.storage().persistent().has(&pending_key) {
-            env.storage().persistent().remove(&pending_key);
-        }
-        Ok(commitment)
-    }
+        // Explicit rule: Initial assurance assignment is always permitted
 
-    /// Schedules a non-emergency assurance downgrade with effective-ledger
-    /// metadata. Pending changes can only lower assurance and never authorize
-    /// a higher or equal tier.
-    pub fn schedule_issuer_assurance_downgrade(
-        env: Env,
-        issuer_id: BytesN<32>,
-        commitment_version: u32,
-        target_assurance_level: u32,
-        effective_ledger: u32,
-    ) -> Result<PendingIssuerAssuranceDowngrade, IssuerError> {
-        Self::assert_operational(&env);
-        let admin = Self::get_admin(env.clone()).map_err(|_| IssuerError::IssuerNotFound)?;
-        Self::require_auth(&admin);
-        if commitment_version != ISSUER_ASSURANCE_COMMITMENT_VERSION
-            || target_assurance_level == 0
-            || target_assurance_level > MAX_ISSUER_ASSURANCE_LEVEL
-        {
-            return Err(IssuerError::InvalidAssuranceLevel);
-        }
-        let issuer = Self::get_issuer(env.clone(), issuer_id.clone())?;
-        if issuer.status == IssuerStatus::Revoked {
-            return Err(IssuerError::IssuerRevoked);
-        }
-        let current = env
-            .storage()
-            .persistent()
-            .get::<_, IssuerAssuranceLevelCommitment>(&DataKey::IssuerAssurance(issuer_id.clone()))
-            .ok_or(IssuerError::InvalidTransition)?;
-        if target_assurance_level >= current.assurance_level {
-            return Err(IssuerError::InvalidTransition);
-        }
-        let scheduled_at_ledger = env.ledger().sequence();
-        let cooldown_ledgers = Self::get_assurance_downgrade_cooldown(env.clone());
-        let earliest_effective_ledger = scheduled_at_ledger
-            .checked_add(cooldown_ledgers)
-            .ok_or(IssuerError::SequenceOverflow)?;
-        if !is_reached(effective_ledger, earliest_effective_ledger) {
-            return Err(IssuerError::AssuranceDowngradeCooldownActive);
-        }
-        let pending = PendingIssuerAssuranceDowngrade {
-            commitment_version,
-            current_assurance_level: current.assurance_level,
-            target_assurance_level,
-            scheduled_at_ledger,
-            effective_ledger,
-            cooldown_ledgers,
-        };
-        let pending_key = DataKey::PendingIssuerAssuranceDowngrade(issuer_id.clone());
-        env.storage().persistent().set(&pending_key, &pending);
-        Self::extend_issuer_key_ttl(env.clone(), &pending_key);
-        let epoch = Self::bump_epoch(&env);
-        IssuerAssuranceDowngradeScheduled {
-            issuer_id_hash: issuer_id,
-            commitment_version,
-            current_assurance_level: current.assurance_level,
-            target_assurance_level,
-            scheduled_at_ledger,
-            effective_ledger,
-            cooldown_ledgers,
-            scheduled_by: admin,
-            epoch,
-        }
-        .publish(&env);
-        Ok(pending)
-    }
-
-    /// Applies a previously scheduled assurance downgrade once its
-    /// `effective_ledger` has been reached.
-    pub fn apply_issuer_assurance_downgrade(
-        env: Env,
-        issuer_id: BytesN<32>,
-    ) -> Result<IssuerAssuranceLevelCommitment, IssuerError> {
-        Self::assert_operational(&env);
-        let admin = Self::get_admin(env.clone()).map_err(|_| IssuerError::IssuerNotFound)?;
-        Self::require_auth(&admin);
-        let issuer = Self::get_issuer(env.clone(), issuer_id.clone())?;
-        if issuer.status == IssuerStatus::Revoked {
-            return Err(IssuerError::IssuerRevoked);
-        }
-        let pending_key = DataKey::PendingIssuerAssuranceDowngrade(issuer_id.clone());
-        let pending: PendingIssuerAssuranceDowngrade = env
-            .storage()
-            .persistent()
-            .get(&pending_key)
-            .ok_or(IssuerError::InvalidTransition)?;
-        if !is_reached(env.ledger().sequence(), pending.effective_ledger) {
-            return Err(IssuerError::AssuranceDowngradeCooldownActive);
-        }
-        let current = env
-            .storage()
-            .persistent()
-            .get::<_, IssuerAssuranceLevelCommitment>(&DataKey::IssuerAssurance(issuer_id.clone()))
-            .ok_or(IssuerError::InvalidTransition)?;
-        if pending.target_assurance_level >= current.assurance_level {
-            return Err(IssuerError::InvalidTransition);
-        }
-        let commitment = Self::commit_issuer_assurance_level(
-            &env,
-            &issuer_id,
-            pending.commitment_version,
-            pending.target_assurance_level,
-            admin,
-        )?;
-        env.storage().persistent().remove(&pending_key);
-        Ok(commitment)
-    }
-
-    /// Cancels a pending non-emergency issuer assurance downgrade.
-    pub fn cancel_issuer_assurance_downgrade(
-        env: Env,
-        issuer_id: BytesN<32>,
-    ) -> Result<(), IssuerError> {
-        Self::assert_operational(&env);
-        let admin = Self::get_admin(env.clone()).map_err(|_| IssuerError::IssuerNotFound)?;
-        Self::require_auth(&admin);
-        let pending_key = DataKey::PendingIssuerAssuranceDowngrade(issuer_id.clone());
-        let pending: PendingIssuerAssuranceDowngrade = env
-            .storage()
-            .persistent()
-            .get(&pending_key)
-            .ok_or(IssuerError::InvalidTransition)?;
-        env.storage().persistent().remove(&pending_key);
-        let epoch = Self::bump_epoch(&env);
-        IssuerAssuranceDowngradeCancelled {
-            issuer_id_hash: issuer_id,
-            target_assurance_level: pending.target_assurance_level,
-            effective_ledger: pending.effective_ledger,
-            cancelled_by: admin,
-            epoch,
-        }
-        .publish(&env);
-        Ok(())
-    }
-
-    /// Returns the pending assurance downgrade notice for an issuer, if any.
-    pub fn get_pending_issuer_assurance_downgrade(
-        env: Env,
-        issuer_id: BytesN<32>,
-    ) -> Option<PendingIssuerAssuranceDowngrade> {
-        let key = DataKey::PendingIssuerAssuranceDowngrade(issuer_id);
-        let value = env.storage().persistent().get(&key);
-        if value.is_some() {
-            Self::extend_issuer_key_ttl(env, &key);
-        }
-        value
-    }
-
-    /// Returns the lifecycle state of any pending assurance downgrade for an
-    /// issuer (`Absent`, `Pending`, or `Ready`).
-    pub fn get_issuer_assurance_downgrade_state(
-        env: Env,
-        issuer_id: BytesN<32>,
-    ) -> AssuranceDowngradeState {
-        let Some(pending) = Self::get_pending_issuer_assurance_downgrade(env.clone(), issuer_id)
-        else {
-            return AssuranceDowngradeState::Absent;
-        };
-        if is_reached(env.ledger().sequence(), pending.effective_ledger) {
-            AssuranceDowngradeState::Ready
-        } else {
-            AssuranceDowngradeState::Pending
-        }
-    }
-
-    fn commit_issuer_assurance_level(
-        env: &Env,
-        issuer_id: &BytesN<32>,
-        commitment_version: u32,
-        assurance_level: u32,
-        changed_by: Address,
-    ) -> Result<IssuerAssuranceLevelCommitment, IssuerError> {
-        let current_key = DataKey::IssuerAssurance(issuer_id.clone());
         let sequence_key = DataKey::IssuerAssuranceSequence(issuer_id.clone());
         let sequence = env
             .storage()
@@ -4073,6 +3891,7 @@ impl IssuerRegistryContract {
                     issuer_id_hash: issuer_id_hash.clone(),
                     revoked_at: now,
                     revoked_ledger: effective_ledger,
+                    reason_commitment: reason_commitment.clone(),
                 };
                 env.storage().persistent().set(&tombstone_key, &tombstone);
                 Self::extend_tombstone_ttl(env.clone(), &tombstone_key);

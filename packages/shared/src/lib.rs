@@ -487,6 +487,19 @@ pub struct GenesisRecord {
     pub initialized_at_ledger: u32,
 }
 
+/// Input for batch proof registration operations.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProofRegistrationInput {
+    pub proof_id_hash: BytesN<32>,
+    pub commitment_hash: BytesN<32>,
+    pub issuer_address: Address,
+    pub schema_version: u32,
+    pub expires_at: u64,
+    pub predecessor_id_hash: Option<BytesN<32>>,
+    pub proof_type: BytesN<32>,
+}
+
 /// Record for an auxiliary payload commitment stored alongside a proof.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1737,6 +1750,11 @@ pub const CONFIG_HISTORY_CAPACITY: u32 = 32;
 /// unbounded read.
 pub const MAX_CONFIG_HISTORY_PAGE: u32 = 20;
 
+/// Governed minimum cooldown between successive guardian rotations, in ledgers.
+/// Prevents rapid rotation attacks while allowing emergency response.
+/// About one day at five seconds per ledger.
+pub const GUARDIAN_ROTATION_COOLDOWN_LEDGERS: u32 = 17_280;
+
 /// Category of a recorded protocol-config change. Distinct from the raw
 /// parameter value: history entries carry only this tag, a commitment to the
 /// changed value, and version/ledger metadata ? never the sensitive value
@@ -2583,7 +2601,7 @@ pub struct IssuerStatusResult {
 }
 
 /// Minimal durable evidence that an issuer identifier was revoked. It excludes
-/// addresses, metadata, policy commitments, and revocation reasons.
+/// addresses, metadata, policy commitments, and raw revocation reasons.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IssuerRevocationTombstone {
@@ -2591,6 +2609,9 @@ pub struct IssuerRevocationTombstone {
     pub issuer_id_hash: BytesN<32>,
     pub revoked_at: u64,
     pub revoked_ledger: u32,
+    /// SHA-256 commitment over the canonical revocation reason. Never stores
+    /// raw reason text. The all-zero digest is rejected at registration.
+    pub reason_commitment: BytesN<32>,
 }
 
 #[contracttype]
